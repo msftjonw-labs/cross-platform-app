@@ -19,11 +19,13 @@ RUN npm.cmd run build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
 FROM mcr.microsoft.com/windows/nanoserver:ltsc2022 AS final
 USER ContainerAdministrator
 WORKDIR C:/app
-RUN mkdir C:\data && icacls C:\data /grant "ContainerUser:(OI)(CI)M"
+# Use ContainerUser's well-known SID because Nano Server may not resolve its account name.
+RUN mkdir C:\data && icacls C:\data /grant "*S-1-5-93-2-2:(OI)(CI)M"
 COPY --from=build C:/node/node.exe C:/node/node.exe
 COPY --from=build C:/app/package.json ./
 COPY --from=build C:/app/node_modules/ node_modules/
 COPY --from=build C:/app/dist/ dist/
+COPY public/ public/
 ENV NODE_ENV=production
 ENV PORT=8080
 ENV Storage__Directory=C:/data

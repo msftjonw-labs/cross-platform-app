@@ -1,6 +1,7 @@
 # cross-platform-app
 
 A TypeScript task-management REST API for Node.js 24, Linux containers, and Windows Nano Server containers.
+Includes a browser UI served by the same application, with no frontend build or third-party browser dependencies.
 
 ## Run locally
 
@@ -26,8 +27,15 @@ npm start
 ```
 
 Use `npm run dev` for native TypeScript execution with automatic restarts.
+Open `http://localhost:8080/` and enter the configured API key to manage projects, create and
+assign tasks, change statuses, view status history, and filter tasks by project, status, or overdue state.
+The key is held only in memory in the current tab, not browser storage; disconnecting or reloading
+clears it. This is a shared-key local demo, not a multi-user sign-in system. Use HTTPS if exposing it
+beyond localhost. Due dates entered in the UI use local time and are sent to the API as UTC timestamps.
+Use Refresh to retrieve external changes and updated overdue flags.
 Run `npm test` for type checking and tests, or `npm run check` for type checking alone.
 `npm run build` compiles the application into `dist/`; no .NET SDK is required.
+Keep `public/` alongside `dist/` when deploying the compiled app; both container images include it.
 
 ## Configuration
 
@@ -48,7 +56,8 @@ Overdue flags are refreshed at startup and periodically, and completed tasks are
 ## API
 
 `GET /healthz` returns `{"status":"ok"}` without authentication.
-All other endpoints require exactly one `X-Api-Key` header. Send JSON bodies with `Content-Type: application/json`.
+The UI shell (`/`, `/app.js`, and `/styles.css`) is also public; it contains no API key or task data.
+All API endpoints require exactly one `X-Api-Key` header. Send JSON bodies with `Content-Type: application/json`.
 Validation failures return HTTP 400, invalid credentials return 401, and missing resources return 404.
 
 | Method | Path | Body / query |
@@ -83,6 +92,12 @@ Windows (run on a compatible Windows host with Docker in Windows-container mode)
 docker build -f Dockerfile.windows -t task-api .
 docker run --rm -p 8080:8080 --env Api__Key -v task-data:C:/data task-api
 ```
+
+For local-only Windows NAT access, omit `-p` and open the container's private IP on port 8080.
+Find the IP with `docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' <container-name>`.
+Windows NAT does not support binding a published port specifically to `127.0.0.1`; an unqualified
+`-p` publishes on all host interfaces. The private container IP may change after restarting.
+Use `--isolation=hyperv` for builds and runs when required for host/image compatibility.
 
 Both images run as a non-administrator/non-root user and listen on port 8080.
 The Windows image builds on Server Core and copies the Node.js runtime and compiled application

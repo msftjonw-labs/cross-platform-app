@@ -38,7 +38,32 @@ async function fixture(t: TestContext) {
   return { store, request, baseUrl };
 }
 
-test("health is public; every other path requires exactly one valid API key", async (t) => {
+test("the web UI is public without exposing protected API data", async (t) => {
+  const { baseUrl } = await fixture(t);
+  for (const [path, type, content] of [
+    ["/", "text/html", "Taskboard"],
+    ["/app.js", "text/javascript", "X-Api-Key"],
+    ["/styles.css", "text/css", ".topbar"]
+  ] as const) {
+    const response = await fetch(`${baseUrl}${path}`);
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get("content-type")?.startsWith(type));
+    const text = await response.text();
+    assert.ok(text.includes(content));
+    assert.ok(!text.includes(apiKey));
+    assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  }
+  const head = await fetch(`${baseUrl}/`, { method: "HEAD" });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), "");
+  for (const path of ["/package.json", "/src/server.ts", "/__proto__", "/public/index.html"]) {
+    assert.equal((await fetch(`${baseUrl}${path}`)).status, 401);
+  }
+  assert.equal((await fetch(`${baseUrl}/`, { method: "POST" })).status, 401);
+});
+
+test("health is public; API paths require exactly one valid API key", async (t) => {
   const { baseUrl } = await fixture(t);
   const health = await fetch(`${baseUrl}/healthz`);
   assert.equal(health.status, 200);

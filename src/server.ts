@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -68,6 +69,25 @@ export function createApi(store: TaskStore, apiKey: string) {
   async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const url = new URL(request.url ?? "/", "http://localhost");
     const path = url.pathname;
+    const method = request.method === "HEAD" ? "GET" : request.method;
+    const assets: Record<string, { file: string; type: string }> = {
+      "/": { file: "index.html", type: "text/html; charset=utf-8" },
+      "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
+      "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" }
+    };
+    const asset = Object.hasOwn(assets, path) ? assets[path] : undefined;
+    if (method === "GET" && asset) {
+      const content = await readFile(new URL(`../public/${asset.file}`, import.meta.url));
+      response.writeHead(200, {
+        "Content-Type": asset.type,
+        "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store"
+      });
+      response.end(request.method === "HEAD" ? undefined : content);
+      return;
+    }
     if (path !== "/healthz") {
       const keys = request.headersDistinct["x-api-key"];
       const key = keys?.length === 1 ? keys[0] : undefined;
@@ -76,7 +96,6 @@ export function createApi(store: TaskStore, apiKey: string) {
       }
     }
 
-    const method = request.method === "HEAD" ? "GET" : request.method;
     if (method === "GET" && path === "/healthz") {
       json(response, 200, { status: "ok" });
     } else if (method === "GET" && path === "/projects") {
