@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { ManagementStore } from "../src/management/store.ts";
+
+test("restarting the backend preserves a dashboard session and stopping it releases the state lock", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "management-lifecycle-"));
+  const probe = createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const address = probe.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => probe.close((error) => error ? reject(error) : resolve()));
+  const base = `http://127.0.0.1:${port}`;
+  const moduleUrl = new URL("../src/management/app.ts", import.meta.url).href;
+  const script = `import { startManagement } from ${JSON.stringify(moduleUrl)};
+await startManagement(process.env, async url => console.log("LAUNCH " + new URL(url).hash.slice(8)));`;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: {
+      ...process.env, Management__ApiKey: randomBytes(32).toString("hex"),
+      Management__Port: String(port), Management__Directory: directory,
+      Management__Config: join(process.cwd(), "management.config.json")
+    },
+    stdio: ["ignore", "pipe", "pipe"], windowsHide: true
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  });
+  const token = await new Promise<string>((resolve, reject) => {
+    let output = "";
+    const timeout = setTimeout(() => reject(new Error("Backend did not start.")), 15_000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString();
+      const match = /LAUNCH ([a-f0-9]{64})/.exec(output);
+      if (match?.[1]) { clearTimeout(timeout); resolve(match[1]); }
+    });
+    child.once("error", reject);
+    child.once("exit", (code) => reject(new Error(`Backend exited before startup (${code}).`)));
+  });
+  const signIn = await fetch(`${base}/v1/session`, {
+    method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: token })
+  });
+  assert.equal(signIn.status, 200);
+  const cookie = signIn.headers.get("set-cookie")!.split(";")[0]!;
+  const headers = { Cookie: cookie, Origin: base };
+  const before = await (await fetch(`${base}/v1/backend`, { headers })).json();
+  assert.equal((await fetch(`${base}/v1/backend/restart`, { method: "POST", headers })).status, 202);
+  let after;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    try {
+      const response = await fetch(`${base}/v1/backend`, { headers });
+      if (response.ok) {
+        after = await response.json();
+        if (after.instanceId !== before.instanceId) break;
+      }
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+    }
+  }
+  assert.ok(after && after.instanceId !== before.instanceId, "A new backend instance should become available.");
+  assert.equal((await fetch(`${base}/v1/session`, { headers })).status, 200);
+  const exited = once(child, "exit");
+  assert.equal((await fetch(`${base}/v1/backend/stop`, { method: "POST", headers })).status, 202);
+  const [code] = await exited;
+  assert.equal(code, 0);
+  const store = new ManagementStore(directory);
+  await store.initialize();
+  await store.close();
+});

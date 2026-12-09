@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Container Control</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script type="module" src="/dashboard.js"></script>
+</head>
+<body>
+  <header>
+    <a class="brand" href="/">Container Control<span>WSLc + nerdctl / containerd</span></a>
+    <div class="toolbar"><span id="connection">Disconnected</span><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
+  </header>
+  <main>
+    <section id="login" class="panel welcome">
+      <p class="eyebrow">LOCAL CONTAINER WORKSPACE</p>
+      <h1>Two platforms.<br>One control plane.</h1>
+      <p>Inspect Linux and Windows containers, manage deployments, and track every operation.</p>
+      <p class="muted">The application opens a secure sign-in link automatically. No API key entry is needed. If your session has expired or you signed out, launch Container Control again to open a new link.</p>
+      <button id="reconnect" type="button">Reconnect existing session</button>
+    </section>
+    <p id="message" role="status" aria-live="polite"></p>
+    <div id="workspace" hidden>
+      <div class="heading">
+        <div><p class="eyebrow">OVERVIEW</p><h1>Your container workspace</h1></div>
+        <button id="refresh" class="secondary">Refresh now</button>
+      </div>
+      <p id="updated" class="muted">Waiting for inventory.</p>
+      <section id="runtimes" class="runtime-grid" aria-label="Runtime status"></section>
+      <section class="panel">
+        <div class="heading"><h2>Container inventory</h2><div class="toolbar"><label class="inline">Platform
+          <select id="filter"><option value="both">Both platforms</option><option value="linux">Linux / WSLc</option><option value="windows">Windows / nerdctl</option></select>
+        </label><label class="inline">State
+          <select id="state-filter"><option value="">All states</option></select>
+        </label></div></div>
+        <p class="muted">All visible containers are listed. Unmanaged containers are read-only. Windows inventory uses the configured namespace.</p>
+        <div class="table-wrap"><table><thead><tr><th>Name / ID</th><th>Platform</th><th>Image</th><th>State / health</th><th>Ownership</th><th>Application</th></tr></thead><tbody id="containers"></tbody></table></div>
+      </section>
+      <div class="layout">
+        <aside>
+          <section class="panel">
+            <h2>Create deployment</h2>
+            <form id="create-form">
+              <fieldset id="create-fields" disabled>
+                <label for="deployment-id">Deployment Name (Required)</label>
+                <input id="deployment-id" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40" placeholder="my-workspace">
+                <label for="create-target">Target</label>
+                <select id="create-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
+                <label for="create-profile">Approved profile</label><select id="create-profile" required></select>
+                <label for="create-port">Linux host port (optional)</label><input id="create-port" type="number" min="1024" max="65535" placeholder="Profile default">
+                <p class="muted">Linux binds to localhost. Windows uses a private NAT address. Each platform gets its own retained data volume.</p>
+                <button type="submit">Create deployment</button>
+              </fieldset>
+            </form>
+          </section>
+          <section class="panel">
+            <h2>Launch custom images</h2>
+            <p class="muted">Run trusted images only. Images use their own entrypoint and command; task-app settings and data volumes are not injected.</p>
+            <form id="custom-form">
+              <label for="custom-id">Deployment Name (Required)</label>
+              <input id="custom-id" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40">
+              <label for="custom-target">Target</label>
+              <select id="custom-target"><option value="linux">Linux only</option><option value="windows">Windows only</option><option value="both">Linux + Windows</option></select>
+              <fieldset id="custom-linux">
+                <legend>Linux image</legend>
+                <label for="linux-image">Local image or registry reference</label>
+                <input id="linux-image" list="linux-images" required maxlength="256" placeholder="nginx:stable">
+                <datalist id="linux-images"></datalist>
+                <button id="load-linux-images" type="button" class="secondary">Load local Linux images</button>
+                <label for="linux-pull">Image source</label>
+                <select id="linux-pull"><option value="local">Use local image</option><option value="pull">Pull from registry before first launch</option></select>
+                <label for="linux-container-port">Container TCP port (optional)</label><input id="linux-container-port" type="number" min="1" max="65535">
+                <label for="custom-host-port">Localhost TCP port (required when publishing)</label><input id="custom-host-port" type="number" min="1024" max="65535">
+                <label for="linux-environment">Environment variables (KEY=value, one per line)</label><textarea id="linux-environment" rows="3"></textarea>
+              </fieldset>
+              <fieldset id="custom-windows" hidden disabled>
+                <legend>Windows image</legend>
+                <label for="windows-image">Local image or registry reference</label>
+                <input id="windows-image" list="windows-images" required maxlength="256" placeholder="registry.example.com/app:windows">
+                <datalist id="windows-images"></datalist>
+                <button id="load-windows-images" type="button" class="secondary">Load local Windows images</button>
+                <label for="windows-pull">Image source</label>
+                <select id="windows-pull"><option value="local">Use local image</option><option value="pull">Pull from registry before first launch</option></select>
+                <label for="windows-container-port">Application TCP port (optional, private NAT)</label><input id="windows-container-port" type="number" min="1" max="65535">
+                <label for="windows-environment">Environment variables (KEY=value, one per line)</label><textarea id="windows-environment" rows="3"></textarea>
+              </fieldset>
+              <p class="muted">Environment values are saved in local deployment state: do not enter secrets. Registry authentication uses the runtime's existing login. Pulls can take up to the configured command timeout. Custom image readiness checks running state, not HTTP health. Windows links require an IP address reported by the runtime.</p>
+              <button id="custom-submit" type="submit">Launch custom deployment</button>
+            </form>
+          </section>
+          <section class="panel"><h2>Approved profiles</h2><div id="profiles"></div></section>
+        </aside>
+        <section class="panel">
+          <div class="heading"><h2>Managed deployments</h2><span id="deployment-count" class="muted"></span></div>
+          <p class="muted">Updates and restarts recreate selected containers and cause downtime. Deleting containers retains their data volumes.</p>
+          <div id="deployments"></div>
+        </section>
+      </div>
+      <section class="panel">
+        <div class="heading"><h2>Operation history</h2><span class="muted">Auto-refresh every 5 seconds</span></div>
+        <p class="muted">Accepted is not completed. Combined operations may partially succeed; inspect each platform's result.</p>
+        <div id="operations"></div>
+      </section>
+    </div>
+    <dialog id="editor">
+      <form id="edit-form">
+        <h2 id="edit-title">Update deployment</h2>
+        <p class="muted">Selected containers will be recreated. A profile is required when adding a platform.</p>
+        <label for="edit-target">Target</label><select id="edit-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
+        <label for="edit-profile">Approved profile</label><select id="edit-profile"><option value="">Keep existing profiles</option></select>
+        <label for="edit-port">Linux host port (optional)</label><input id="edit-port" type="number" min="1024" max="65535" placeholder="Keep existing / profile default">
+        <p id="edit-error" role="alert"></p>
+        <div class="toolbar"><button id="save-edit" type="submit">Apply update</button><button id="cancel-edit" type="button" class="secondary">Cancel</button></div>
+      </form>
+    </dialog>
+  </main>
+</body>
+</html>

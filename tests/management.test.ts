@@ -1,0 +1,568 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { Agent, request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { duplexPair } from "node:stream";
+import { test } from "node:test";
+import type { TestContext } from "node:test";
+import { configuration, ManagementError } from "../src/management/models.ts";
+import type { Configuration, Instance, Platform } from "../src/management/models.ts";
+import { containerName } from "../src/management/runtime.ts";
+import type { ContainerView, Runtime } from "../src/management/runtime.ts";
+import { createManagementApi } from "../src/management/server.ts";
+import { ManagementService } from "../src/management/service.ts";
+import { ManagementStore } from "../src/management/store.ts";
+import { DashboardSessions } from "../src/management/sessions.ts";
+import { ManagementEvents } from "../src/management/events.ts";
+
+const apiKey = "management-test-secret-with-at-least-32-characters";
+const config = configuration.parse({
+  profiles: {
+    demo: {
+      linux: { image: "demo-linux:local" },
+      windows: { image: "demo-windows:local" }
+    },
+    next: {
+      linux: { image: "next-linux:local", hostPort: 18081 },
+      windows: { image: "next-windows:local" }
+    },
+    linux: { linux: { image: "linux-only:local" } }
+  }
+});
+
+class FakeRuntime implements Runtime {
+  containers = new Map<string, ContainerView>();
+  calls: string[] = [];
+  failWindows = false;
+  failValidation = false;
+  addressFailure: (() => void) | undefined;
+  logsFailure = false;
+  gate: Promise<void> = Promise.resolve();
+  async images(platform: Platform): Promise<string[]> { return [`demo-${platform}:local`]; }
+
+  async validate(platform: Platform, instance: Instance): Promise<string | void> {
+    this.calls.push(`validate:${platform}`);
+    if (this.failValidation) throw new ManagementError(502, "image_missing", "Replacement image is unavailable.");
+    if (instance.custom) return `sha256:${"a".repeat(64)}`;
+  }
+  async list(platform: Platform): Promise<ContainerView[]> {
+    if (platform === "windows" && this.failWindows) throw new ManagementError(502, "access_denied", "Windows runtime is inaccessible.");
+    return [...this.containers.values()].filter((entry) => entry.platform === platform).map((entry) => ({ ...entry }));
+  }
+  async inspect(platform: Platform, name: string): Promise<ContainerView | undefined> {
+    return (await this.list(platform)).find((entry) => entry.name === name);
+  }
+  async create(platform: Platform, managerId: string, id: string, instance: Instance): Promise<void> {
+    await this.gate;
+    this.calls.push(`create:${platform}`);
+    if (platform === "windows" && this.failWindows) throw new ManagementError(502, "access_denied", "Windows runtime is inaccessible.");
+    const name = containerName(managerId, id, platform);
+    this.containers.set(name, {
+      id: name, name, platform, image: instance.custom?.image ?? instance.profile!, running: true,
+      managed: true, deploymentId: id, state: "running", health: null
+    });
+  }
+  async remove(platform: Platform, managerId: string, id: string): Promise<void> {
+    this.calls.push(`remove:${platform}`);
+    this.containers.delete(containerName(managerId, id, platform));
+  }
+  async start(platform: Platform, managerId: string, id: string): Promise<void> {
+    this.calls.push(`start:${platform}`);
+    const container = this.containers.get(containerName(managerId, id, platform));
+    if (container) container.running = true;
+  }
+  async stop(platform: Platform, managerId: string, id: string): Promise<void> {
+    this.calls.push(`stop:${platform}`);
+    const container = this.containers.get(containerName(managerId, id, platform));
+    if (container) container.running = false;
+  }
+  async ready(platform: Platform, managerId: string, id: string, instance: Instance): Promise<string> {
+    return this.address(platform, managerId, id, instance);
+  }
+  async address(platform: Platform, _managerId: string, _id: string, instance: Instance): Promise<string> {
+    this.addressFailure?.();
+    return platform === "linux" ? `http://127.0.0.1:${instance.hostPort}` : "http://172.20.1.2:8080";
+  }
+  async logs(): Promise<string> {
+    if (this.logsFailure) throw new ManagementError(404, "container_missing", "Container does not exist.");
+    return "Task API listening on port 8080.";
+  }
+}
+
+async function fixture(
+  t: TestContext, settings: Configuration = config,
+  lifecycle?: (action: "restart" | "stop") => () => void,
+  openBrowser?: () => Promise<void>
+) {
+  const directory = await mkdtemp(join(tmpdir(), "management-api-"));
+  const store = new ManagementStore(directory);
+  await store.initialize();
+  const runtime = new FakeRuntime();
+  const service = new ManagementService(settings, store, runtime);
+  let now = Date.now();
+  const sessions = new DashboardSessions("ContainerControlTest", () => now);
+  const server = createManagementApi(service, apiKey, sessions, lifecycle, openBrowser);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const base = `http://127.0.0.1:${address.port}`;
+  // Exercise Node's real HTTP parser over paired streams, without depending on host networking.
+  const agent = new Agent();
+  agent.createConnection = () => {
+    const [client, peer] = duplexPair();
+    server.emit("connection", peer);
+    return client;
+  };
+  const localFetch = (url: string, init: RequestInit = {}): Promise<Response> => new Promise((resolve, reject) => {
+    const headers = Object.fromEntries(new Headers(init.headers).entries());
+    const request = httpRequest(url, { agent, method: init.method, headers }, (response) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.on("error", reject);
+      response.on("end", () => {
+        const headers = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (Array.isArray(value)) value.forEach((item) => headers.append(name, item));
+          else if (value !== undefined) headers.set(name, value);
+        }
+        resolve(new Response(init.method === "HEAD" ? null : Buffer.concat(chunks), { status: response.statusCode, headers }));
+      });
+    });
+    request.on("error", reject);
+    request.end(init.body);
+  });
+  const request = (path: string, method = "GET", body?: unknown) => localFetch(`${base}${path}`, {
+    method, headers: { "X-Api-Key": apiKey, "Content-Type": "application/json" },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) })
+  });
+  t.after(async () => {
+    agent.destroy();
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+    await service.close();
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  async function complete(response: Response) {
+    assert.equal(response.status, 202, await response.clone().text());
+    const location = response.headers.get("location");
+    assert.ok(location && location.startsWith("/v1/operations/"));
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const operation = await (await request(location)).json();
+      if (!["queued", "running"].includes(operation.status)) return operation;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("Operation failed to finish.");
+  }
+  return {
+    store, service, runtime, request, base, directory, complete, fetch: localFetch, agent, sessions,
+    advanceTime: (milliseconds: number) => { now += milliseconds; }
+  };
+}
+
+test("management API rejects unauthorized, duplicate-key, cross-origin and DNS-rebinding requests", async (t) => {
+  const { base, fetch, agent } = await fixture(t);
+  assert.equal((await fetch(`${base}/healthz`)).status, 200);
+  assert.equal((await fetch(`${base}/v1/containers`)).status, 401);
+  assert.equal((await fetch(`${base}/v1/containers`, { headers: { "X-Api-Key": "wrong" } })).status, 401);
+  for (const [name, value] of [
+    ["Origin", "https://evil.example"],
+    ["Host", "evil.example"],
+    ["Sec-Fetch-Site", "cross-site"]
+  ] as const) {
+    const response = await fetch(`${base}/v1/deployments`, { headers: { [name]: value, "X-Api-Key": apiKey } });
+    assert.equal(response.status, 403);
+    assert.equal(response.headers.get("access-control-allow-origin"), null);
+  }
+  const duplicate = await new Promise<number | undefined>((resolve, reject) => {
+    const request = httpRequest(`${base}/v1/containers`, { agent, headers: { "X-Api-Key": [apiKey, apiKey] } }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    });
+
+    request.on("error", reject);
+    request.end();
+  });
+  assert.equal(duplicate, 401);
+});
+
+test("backend controls require authentication and same-origin intent and run only after accepting the response", async (t) => {
+  const actions: string[] = [];
+  const { base, fetch, sessions } = await fixture(t, config, (action) => () => { actions.push(action); });
+  const signedIn = await fetch(`${base}/v1/session`, {
+    method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: sessions.launchToken() })
+  });
+  const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
+  assert.equal((await fetch(`${base}/v1/backend/restart`, { method: "POST" })).status, 401);
+  assert.equal((await fetch(`${base}/v1/backend/restart`, { method: "POST", headers: { Cookie: cookie } })).status, 403);
+  assert.equal((await fetch(`${base}/v1/backend/stop`, { method: "POST", headers: { Cookie: cookie, Origin: "http://evil.example" } })).status, 403);
+  assert.deepEqual(actions, []);
+  const result = await fetch(`${base}/v1/backend/restart`, { method: "POST", headers: { Cookie: cookie, Origin: base } });
+  assert.equal(result.status, 202);
+  assert.deepEqual(await result.json(), { action: "restart", status: "accepted" });
+  assert.deepEqual(actions, ["restart"]);
+});
+
+test("log snapshots include OS-specific management events and explicitly report container-log failures", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  runtime.failWindows = true;
+  await complete(await request("/v1/deployments", "POST", { id: "demo", profile: "demo", target: "both" }));
+  const linux = await (await request("/v1/deployments/demo/logs?platform=linux")).json();
+  assert.match(linux.text, /Task API listening/);
+  assert.ok(linux.management.some((entry: { message: string }) => entry.message === "create succeeded."));
+  assert.ok(!linux.management.some((entry: { message: string }) => entry.message.includes("access_denied")));
+  runtime.logsFailure = true;
+  const windows = await (await request("/v1/deployments/demo/logs?platform=windows")).json();
+  assert.equal(windows.containerError.code, "container_missing");
+  assert.ok(windows.management.some((entry: { message: string }) => entry.message.includes("access_denied")));
+});
+
+test("management event history is bounded and scoped to the requested deployment and platform", () => {
+  const events = new ManagementEvents();
+  events.record("info", "old", "demo", "linux");
+  for (let index = 0; index < 1000; index++) events.record("info", String(index), "demo", "linux");
+  events.record("info", "other deployment", "other", "linux");
+  events.record("info", "other platform", "demo", "windows");
+  events.record("error", "Linux runtime error", undefined, "linux");
+  const entries = events.forDeployment("demo", "linux", 1000);
+  assert.ok(entries.length <= 1000);
+  assert.ok(!entries.some((entry) => ["old", "other deployment", "other platform"].includes(entry.message)));
+  assert.equal(entries.at(-1)?.message, "Linux runtime error");
+});
+
+test("reopening the browser requires a valid API key, not just a dashboard cookie", async (t) => {
+  let opened = 0;
+  const { base, fetch, sessions } = await fixture(t, config, undefined, async () => { opened++; });
+  assert.equal((await fetch(`${base}/v1/browser`, { method: "POST" })).status, 401);
+  const cookie = sessions.exchange(sessions.launchToken()).split(";")[0]!;
+  assert.equal((await fetch(`${base}/v1/browser`, { method: "POST", headers: { Cookie: cookie, Origin: base } })).status, 403);
+  const response = await fetch(`${base}/v1/browser`, { method: "POST", headers: { "X-Api-Key": apiKey } });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { opened: true });
+  assert.equal(opened, 1);
+});
+
+test("inventory remains available when a container stops or disappears during address discovery", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "race", profile: "demo", target: "linux" }));
+  const container = [...runtime.containers.values()][0]!;
+  runtime.addressFailure = () => {
+    container.running = false;
+    container.state = "exited";
+    throw new ManagementError(502, "container_not_running", "Container is not running.");
+  };
+  const stopped = await (await request("/v1/containers?target=linux")).json();
+  assert.equal(stopped.runtimes[0].available, true);
+  assert.equal(stopped.runtimes[0].containers[0].running, false);
+  assert.equal(stopped.runtimes[0].containers[0].state, "exited");
+  assert.equal(stopped.runtimes[0].containers[0].url, undefined);
+  container.running = true;
+  runtime.addressFailure = () => {
+    runtime.containers.clear();
+    throw new ManagementError(502, "container_not_running", "Container is not running.");
+  };
+  const removed = await (await request("/v1/deployments/race/containers?target=linux")).json();
+  assert.equal(removed.runtimes[0].available, true);
+  assert.deepEqual(removed.runtimes[0].containers, []);
+});
+
+test("custom deployments list images, persist per-platform configuration and immutable image IDs, and reuse lifecycle operations", async (t) => {
+  const { request, complete, store } = await fixture(t);
+  assert.deepEqual(await (await request("/v1/images?platform=linux")).json(), { images: ["demo-linux:local"] });
+  assert.equal((await request("/v1/images?platform=other")).status, 400);
+  const created = await complete(await request("/v1/deployments", "POST", {
+    id: "custom-demo", target: "both", linuxHostPort: 18100,
+    custom: {
+      linux: { image: "nginx:stable", pull: true, containerPort: 80, environment: { MODE: "demo" } },
+      windows: { image: "registry.example.com/app:windows" }
+    }
+  }));
+  assert.equal(created.status, "succeeded");
+  const saved = (await store.read()).deployments.find((entry) => entry.id === "custom-demo")!;
+  assert.equal(saved.instances.linux?.profile, undefined);
+  assert.equal(saved.instances.linux?.custom?.image, "nginx:stable");
+  assert.equal(saved.instances.windows?.custom?.resolvedImage, `sha256:${"a".repeat(64)}`);
+  assert.equal((await complete(await request("/v1/deployments/custom-demo/restart", "POST", { target: "both" }))).status, "succeeded");
+  assert.equal((await complete(await request("/v1/deployments/custom-demo", "PATCH", { target: "linux", linuxHostPort: 18101 }))).status, "succeeded");
+  assert.equal((await store.read()).deployments[0]?.instances.linux?.custom?.image, "nginx:stable");
+});
+
+test("custom image requests reject mixed profiles, unselected OS settings, unsafe references, and incomplete port mappings", async (t) => {
+  const { request, runtime } = await fixture(t);
+  for (const input of [
+    { profile: "demo", custom: { linux: { image: "app:v1" } } },
+    { custom: { windows: { image: "app:windows" } } },
+    { custom: { linux: { image: "--privileged" } } },
+    { custom: { linux: { image: "https://registry.example.com/app" } } },
+    { custom: { linux: { image: "app:v1", containerPort: 80 } } },
+    { custom: { linux: { image: "app:v1", privileged: true } } }
+  ]) {
+    assert.equal((await request("/v1/deployments", "POST", { id: "invalid", target: "linux", ...input })).status, 400);
+  }
+  assert.deepEqual(runtime.calls, []);
+});
+
+test("inventory continues reporting unexpected address-discovery failures", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "failure", profile: "demo", target: "linux" }));
+  runtime.addressFailure = () => {
+    throw new ManagementError(502, "runtime_access_denied", "Access denied.");
+  };
+  const inventory = await (await request("/v1/containers?target=linux")).json();
+  assert.equal(inventory.runtimes[0].available, false);
+  assert.equal(inventory.runtimes[0].error.code, "runtime_access_denied");
+});
+
+test("dashboard assets are public, protected by CSP, and do not expose management data or source files", async (t) => {
+  const { base, fetch } = await fixture(t);
+  for (const [path, contentType, content] of [
+    ["/", "text/html", "Container Control"],
+    ["/dashboard.js", "text/javascript", "/v1/session"],
+    ["/dashboard.css", "text/css", ".runtime-grid"]
+  ] as const) {
+    const response = await fetch(`${base}${path}`);
+    assert.equal(response.status, 200);
+    assert.ok(response.headers.get("content-type")?.startsWith(contentType));
+    const text = await response.text();
+    assert.ok(text.includes(content));
+    assert.ok(!text.includes(apiKey));
+    assert.match(response.headers.get("content-security-policy") ?? "", /script-src 'self'/);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const head = await fetch(`${base}${path}`, { method: "HEAD" });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), "");
+  }
+  for (const path of ["/management.config.json", "/src/management/server.ts", "/public/management/index.html", "/v1/deployments"]) {
+    assert.equal((await fetch(`${base}${path}`)).status, 401);
+  }
+  assert.equal((await fetch(`${base}/`, { headers: { Origin: "https://evil.example" } })).status, 403);
+});
+
+test("launch-token exchange signs in once, protects cookie mutations against CSRF, and revokes sessions on logout", async (t) => {
+  const { base, fetch, sessions } = await fixture(t);
+  const token = sessions.launchToken();
+  const exchange = () => fetch(`${base}/v1/session`, {
+    method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+    body: JSON.stringify({ launchToken: token })
+  });
+  const response = await exchange();
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { authenticated: true });
+  const setCookie = response.headers.get("set-cookie");
+  assert.ok(setCookie);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /Path=\/v1/);
+  const cookie = setCookie.split(";")[0]!;
+  assert.equal((await exchange()).status, 401);
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 200);
+  assert.equal((await fetch(`${base}/v1/session`, { headers: { Cookie: cookie } })).status, 200);
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: `${cookie}; ${cookie}` } })).status, 401);
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie, "X-Api-Key": "wrong" } })).status, 401);
+  const create = (origin?: string) => fetch(`${base}/v1/deployments`, {
+    method: "POST", headers: { Cookie: cookie, "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify({ id: "cookie-demo", profile: "demo", target: "linux" })
+  });
+  assert.equal((await create()).status, 403);
+  assert.equal((await create("http://127.0.0.1:12345")).status, 403);
+  assert.equal((await create(base)).status, 202);
+  const logout = await fetch(`${base}/v1/session`, { method: "DELETE", headers: { Origin: base, Cookie: cookie } });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get("set-cookie") ?? "", /Max-Age=0/);
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 401);
+});
+
+test("expired and replaced launch links cannot sign in; sessions expire and do not survive a backend restart", async (t) => {
+  const { base, fetch, sessions, advanceTime } = await fixture(t);
+  const exchange = (token: string, origin?: string) => fetch(`${base}/v1/session`, {
+    method: "POST", headers: { "Content-Type": "application/json", ...(origin ? { Origin: origin } : {}) },
+    body: JSON.stringify({ launchToken: token })
+  });
+  const replaced = sessions.launchToken();
+  const active = sessions.launchToken();
+  assert.equal((await exchange(replaced, base)).status, 401);
+  assert.equal((await exchange(active)).status, 403);
+  assert.equal((await exchange(active, "http://evil.example")).status, 403);
+  advanceTime(120_000);
+  assert.equal((await exchange(active, base)).status, 401);
+  const signedIn = await exchange(sessions.launchToken(), base);
+  const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 200);
+  assert.equal(new DashboardSessions("ContainerControlTest").authenticated(cookie), false);
+  advanceTime(8 * 60 * 60_000);
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { Cookie: cookie } })).status, 401);
+  // API-key clients remain usable without browser cookies or an Origin header.
+  assert.equal((await fetch(`${base}/v1/profiles`, { headers: { "X-Api-Key": apiKey } })).status, 200);
+});
+
+test("dashboard sessions bound active sessions without evicting valid cookies and reclaim expired capacity", () => {
+  let now = 0;
+  const sessions = new DashboardSessions("ContainerControlTest", () => now);
+  let cookie = "";
+  for (let index = 0; index < 32; index++) cookie = sessions.exchange(sessions.launchToken());
+  assert.throws(() => sessions.exchange(sessions.launchToken()), { code: "session_limit", status: 429 });
+  assert.equal(sessions.authenticated(cookie.split(";")[0]), true);
+  now = 8 * 60 * 60_000;
+  assert.doesNotThrow(() => sessions.exchange(sessions.launchToken()));
+  assert.equal(sessions.authenticated(cookie.split(";")[0]), false);
+});
+
+test("Linux-only CRUD and adding Windows preserve per-platform targeting and discoverable URLs", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  const created = await complete(await request("/v1/deployments", "POST", { id: "demo", profile: "demo", target: "linux" }));
+  assert.equal(created.status, "succeeded");
+  assert.deepEqual(created.results, [{ platform: "linux", status: "succeeded", url: "http://127.0.0.1:18080" }]);
+  assert.ok(!runtime.calls.includes("create:windows"));
+  const added = await complete(await request("/v1/deployments/demo", "PATCH", { profile: "demo", target: "windows" }));
+  assert.equal(added.status, "succeeded");
+  const inventory = await (await request("/v1/deployments/demo/containers")).json();
+  assert.equal(inventory.runtimes.length, 2);
+  assert.equal(inventory.runtimes[1].containers[0].url, "http://172.20.1.2:8080");
+  const before = runtime.calls.length;
+  const updated = await complete(await request("/v1/deployments/demo", "PATCH", { target: "linux", linuxHostPort: 18082 }));
+  assert.equal(updated.status, "succeeded");
+  assert.deepEqual(runtime.calls.slice(before), ["validate:linux", "remove:linux", "create:linux"]);
+  const deployment = await (await request("/v1/deployments/demo")).json();
+  assert.equal(deployment.instances.linux.hostPort, 18082);
+  assert.equal(deployment.instances.windows.profile, "demo");
+  assert.equal((await request("/v1/deployments/demo/logs?platform=windows&tail=10")).status, 200);
+  const deletedLinux = await complete(await request("/v1/deployments/demo?target=linux", "DELETE"));
+  assert.equal(deletedLinux.status, "succeeded");
+  assert.deepEqual(Object.keys((await (await request("/v1/deployments/demo")).json()).instances), ["windows"]);
+  await complete(await request("/v1/deployments/demo?target=windows", "DELETE"));
+  assert.equal((await request("/v1/deployments/demo")).status, 404);
+  assert.equal(runtime.containers.size, 0);
+});
+
+test("both-target failures report partial success; retry recreates only the selected platform", async (t) => {
+  const { runtime, request, complete, directory } = await fixture(t);
+  runtime.failWindows = true;
+  const operation = await complete(await request("/v1/deployments", "POST", { id: "partial", profile: "demo", target: "both" }));
+  assert.equal(operation.status, "partial");
+  assert.equal(operation.results[0].status, "succeeded");
+  assert.equal(operation.results[1].error.code, "access_denied");
+  const inventory = await (await request("/v1/containers?target=both")).json();
+  assert.equal(inventory.runtimes[0].available, true);
+  assert.equal(inventory.runtimes[1].available, false);
+  runtime.failWindows = false;
+  const before = runtime.calls.length;
+  const retry = await complete(await request("/v1/deployments/partial/restart", "POST", { target: "windows" }));
+  assert.equal(retry.status, "succeeded");
+  assert.deepEqual(runtime.calls.slice(before), ["validate:windows", "remove:windows", "create:windows"]);
+  const saved = JSON.parse(await readFile(join(directory, "management.json"), "utf8"));
+  assert.equal(saved.operations[0].status, "partial");
+  assert.equal(saved.operations[1].status, "succeeded");
+  assert.ok(!JSON.stringify(saved).includes(apiKey));
+});
+
+test("Windows-only lifecycle and both-target stop/start/delete operate on exactly the requested containers", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "win", profile: "demo", target: "windows" }));
+  assert.deepEqual(runtime.calls, ["validate:windows", "create:windows"]);
+  await complete(await request("/v1/deployments/win/stop", "POST", { target: "windows" }));
+  assert.equal([...runtime.containers.values()][0]?.running, false);
+  await complete(await request("/v1/deployments/win/start", "POST", { target: "windows" }));
+  assert.equal([...runtime.containers.values()][0]?.running, true);
+  await complete(await request("/v1/deployments/win", "PATCH", { profile: "demo", target: "linux" }));
+  await complete(await request("/v1/deployments/win/stop", "POST", { target: "both" }));
+  assert.ok([...runtime.containers.values()].every((entry) => !entry.running));
+  await complete(await request("/v1/deployments/win/start", "POST", { target: "both" }));
+  assert.ok([...runtime.containers.values()].every((entry) => entry.running));
+  await complete(await request("/v1/deployments/win?target=both", "DELETE"));
+  assert.equal(runtime.containers.size, 0);
+});
+
+test("invalid profiles, ports, arbitrary runtime settings and busy deployments are rejected without runtime changes", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  for (const body of [
+    { id: "bad", profile: "missing", target: "both" },
+    { id: "bad", profile: "linux", target: "both" },
+    { id: "bad", profile: "demo", target: "windows", linuxHostPort: 18080 },
+    { id: "../escape", profile: "demo", target: "linux" },
+    { id: "bad", profile: "demo", target: "linux", image: "arbitrary" },
+    { id: "bad", profile: "demo", target: "linux", privileged: true },
+    { id: "bad", profile: "demo", target: "linux", linuxHostPort: 80 }
+  ]) {
+    assert.equal((await request("/v1/deployments", "POST", body)).status, 400);
+  }
+  assert.deepEqual(runtime.calls, []);
+  await complete(await request("/v1/deployments", "POST", { id: "first", profile: "demo", target: "linux" }));
+  assert.equal((await request("/v1/deployments", "POST", { id: "second", profile: "demo", target: "linux" })).status, 409);
+  assert.equal((await request("/v1/deployments/first", "DELETE")).status, 400);
+  assert.equal((await request("/v1/containers?target=linux&target=windows")).status, 400);
+  assert.equal((await request("/v1/deployments/first/logs?platform=linux&tail=1001")).status, 400);
+  let release!: () => void;
+  runtime.gate = new Promise((resolve) => { release = resolve; });
+  let response: Response;
+  try {
+    response = await request("/v1/deployments/first/restart", "POST", { target: "linux" });
+    assert.equal(response.status, 202);
+    assert.equal((await request("/v1/deployments/first/stop", "POST", { target: "linux" })).status, 409);
+  } finally {
+    release();
+  }
+  await complete(response);
+});
+
+test("replacement preflight failure leaves the existing container untouched and reports failure", async (t) => {
+  const { request, complete, runtime } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "safe", profile: "demo", target: "both" }));
+  const before = runtime.calls.length;
+  runtime.failValidation = true;
+  const operation = await complete(await request("/v1/deployments/safe", "PATCH", { target: "both", profile: "next" }));
+  assert.equal(operation.status, "failed");
+  assert.deepEqual(runtime.calls.slice(before), ["validate:linux", "validate:windows"]);
+  assert.equal(runtime.containers.size, 2);
+  assert.ok([...runtime.containers.values()].every((entry) => entry.image === "demo"));
+});
+
+test("request bodies are bounded and malformed JSON has an explicit problem response", async (t) => {
+  const { base, fetch } = await fixture(t);
+  for (const [body, type, status] of [
+    ["{", "application/json", 400],
+    ["{}", "text/plain", 415],
+    [JSON.stringify({ padding: "x".repeat(17_000) }), "application/json", 413]
+  ] as const) {
+    const response = await fetch(`${base}/v1/deployments`, {
+      method: "POST", headers: { "X-Api-Key": apiKey, "Content-Type": type }, body
+    });
+    assert.equal(response.status, status);
+    assert.match(response.headers.get("content-type") ?? "", /problem\+json/);
+  }
+});
+
+test("durable store excludes concurrent managers and marks unfinished work interrupted on recovery", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "management-recovery-"));
+  const first = new ManagementStore(directory);
+  const second = new ManagementStore(directory);
+  try {
+    await first.initialize();
+    await assert.rejects(second.initialize(), /already being held/);
+    const managerId = (await first.read()).managerId;
+    await first.change((state) => {
+      state.deployments.push({
+        id: "interrupted", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        instances: { linux: { profile: "demo", hostPort: 18080 } }
+      });
+      state.operations.push({
+        id: "12345678-1234-4234-8234-123456789012", deploymentId: "interrupted", action: "create", target: "linux",
+        status: "running", createdAt: new Date().toISOString(), results: [{ platform: "linux", status: "pending" }]
+      });
+    });
+    await first.close();
+    await second.initialize();
+    const restored = await second.read();
+    assert.equal(restored.managerId, managerId);
+    assert.equal(restored.deployments[0]?.id, "interrupted");
+    assert.equal(restored.operations[0]?.status, "interrupted");
+    assert.equal(restored.operations[0]?.results[0]?.error?.code, "service_restarted");
+  } finally {
+    await first.close();
+    await second.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

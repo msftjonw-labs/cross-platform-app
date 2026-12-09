@@ -103,3 +103,437 @@ Both images run as a non-administrator/non-root user and listen on port 8080.
 The Windows image builds on Server Core and copies the Node.js runtime and compiled application
 into Nano Server LTSC 2022. Its Node.js download is checksum-verified; override both `NODE_VERSION`
 and `NODE_SHA256` build arguments together when upgrading.
+
+## Container management REST API
+
+A **separate native Windows process** manages Linux containers through WSLc and Windows containers
+through nerdctl/containerd. The task API above is unchanged. A graphical dashboard is served at `/`.
+The management API supports Linux-only, Windows-only, and combined deployments using profiles
+in [management.config.json](./management.config.json) or trusted custom images selected in the dashboard.
+
+### Prerequisites and images
+
+- Windows 11 Enterprise with Containers, Hyper-V, and WSL/WSLc available and configured.
+- Node.js 24 and this application's installed dependencies (`npm ci`).
+- `wslc.exe` and `nerdctl.exe` on the management process's trusted `PATH`.
+- A running Windows containerd service, working nerdctl Windows NAT/CNI networking, and
+  access to containerd's named pipe. Use a process with the required Windows privileges;
+  the API does not elevate itself or change host permissions/network configuration.
+- Run under the Windows account that owns the intended WSLc session. Set `wslcSession` in
+  the configuration if an explicit session is required. Elevated and non-elevated processes can
+  default to different sessions, even under the same account. Use `wslc info` to find the session's
+  display name and verify it with `wslc --session <display-name> ps --all`.
+  This machine's configuration explicitly selects `wslc-cli-jonw`, which owns its Linux images
+  and containers. After changing the selection, restart the backend to reload the configuration.
+
+Build the Linux image before creating deployments:
+
+```powershell
+wslc build -f Dockerfile.linux -t cross-platform-app-linux:local .
+```
+
+For Windows, build [Dockerfile.windows](./Dockerfile.windows) using a compatible Windows image
+builder, then load its image archive into the **configured containerd namespace**:
+
+```powershell
+nerdctl --namespace cross-platform-api load --input .\cross-platform-app-windows.tar
+nerdctl --namespace cross-platform-api images
+```
+
+The archive must contain the tag `cross-platform-app-windows:local`, or change the profile to the
+loaded tag. Alternatively, pull an approved prebuilt Windows image into that namespace and update
+the profile. Images in another namespace or Docker's image store are not automatically available.
+If a compatible image already exists in another containerd namespace, use `nerdctl --namespace
+<source> save --output <archive> <image>`, load it into the configured namespace, and tag it there
+as `cross-platform-app-windows:local`. These commands require access to containerd's named pipe.
+Building Windows images with nerdctl requires a separately configured, compatible BuildKit daemon;
+this API does not install a builder or build images during a request.
+
+Both profile images must use this app's Node.js layout, expose the configured HTTP port,
+honor `PORT` and `Storage__Directory`, and provide the configured health path. The Windows profile
+uses Nano Server with `C:\node\node.exe`, Hyper-V isolation, and the existing `nat` CNI network.
+Profile preflight checks require images to be present locally; container creation uses `--pull never`.
+An unavailable replacement image or missing environment reference fails before the old container
+is removed. Registry/TLS failures must be fixed in the build environment, not by disabling TLS.
+
+### Start the management service
+
+Use independent secrets for management access and for the task API inside the containers:
+
+```powershell
+npm.cmd run build
+$env:Management__ApiKey = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+$env:TaskApi__Key = node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+$headers = @{ 'X-Api-Key' = $env:Management__ApiKey }
+npm.cmd run management:start
+```
+
+Keep the service process running. Issue requests from a separate terminal configured with the
+same management key, or launch the service in another terminal with securely supplied environment
+variables. Secrets generated above are not persisted by the management service. Re-supply the same
+`TaskApi__Key` after service restarts to keep container credentials consistent.
+Use `npm.cmd run management:dev` for development. The API binds **only to `127.0.0.1:9090`**;
+it has no remote listener, automatic privilege escalation, Windows service installer, or background
+process supervisor. On Windows, both startup commands open an automatic dashboard sign-in link
+in your default browser through the Windows URL association. Press Enter in the service console
+to open a fresh link. If no tab opens, check the Windows default browser association and the console
+for an explicit launch error; visiting the dashboard URL without a link cannot create a session.
+
+| Environment variable | Default | Description |
+| --- | --- | --- |
+| `Management__ApiKey` | Required | Management key, at least 32 non-blank characters. |
+| `Management__Port` | `9090` | Loopback listener port, 1024–65535. |
+| `Management__Config` | `management.config.json` | Trusted administrator-controlled profile configuration, relative to the process working directory. |
+| `Management__Directory` | `data/management` | Durable deployment/operation state and heartbeat-backed exclusive lock. |
+| `TaskApi__Key` | Required by sample profile | Application credential injected as `Api__Key` into new/recreated containers. |
+
+Profile `environment` values are **service environment-variable names**, not literal secrets.
+Custom deployments can supply image references and literal environment values. Requests cannot
+supply commands, bind mounts, runtime names, privilege flags, or isolation options. Profile
+config changes require a management-service restart.
+Treat configuration, state, executable search paths, and the Windows account as trusted.
+
+### One request: Linux, Windows, or both
+
+```powershell
+$base = 'http://127.0.0.1:9090'
+$headers = @{ 'X-Api-Key' = $env:Management__ApiKey }
+$operation = Invoke-RestMethod "$base/v1/deployments" -Method Post -Headers $headers `
+  -ContentType 'application/json' `
+  -Body '{"id":"demo","profile":"task-api","target":"both","linuxHostPort":18080}'
+
+do {
+  Start-Sleep -Seconds 1
+  $operation = Invoke-RestMethod "$base/v1/operations/$($operation.id)" -Headers $headers
+} while ($operation.status -in @('queued', 'running'))
+$operation
+```
+
+Use `"target":"linux"` or `"target":"windows"` to operate on only that platform. Omit
+`linuxHostPort` for Windows-only requests. Linux defaults to the profile's host port and publishes
+on `127.0.0.1` only. Windows uses its discovered private NAT address with no published host port;
+its address can change on recreation. Completed create/update/start/restart results include the app
+URL. Live managed-container inventory also discovers current URLs (it does not probe HTTP health).
+The sample profile uses port 18080 to avoid the task API's usual local port 8080; choose another
+unoccupied port if necessary.
+
+### Custom images from the dashboard
+
+Use **Launch custom images**, select Linux, Windows, or both, and click **Load local images**
+for each selected OS. The image field offers local-image suggestions and also accepts registry
+references such as `nginx:stable`. Choose **Pull from registry before first launch** for a registry
+image; otherwise it must already exist in the configured WSLc session or containerd namespace.
+Both-platform deployments require separate image references for each OS.
+
+Custom images preserve their own entrypoint and command, receive only the environment overrides
+you enter, and do not receive the task app's data volume, restart policy, PORT, or credentials.
+Linux TCP publishing is optional and requires both container and localhost port fields.
+Windows keeps Hyper-V isolation and private NAT networking. Its application link is available only
+when a port is configured and container inspection reports a private IPv4 address; no Node.js
+executable is assumed inside a custom image. Readiness means the container is running, not that
+the application has passed an HTTP health check. Applications must start from the image defaults.
+
+Registry authentication uses the runtime's existing login under the backend's Windows account;
+configure private-registry access externally. Pulls run in the existing operation queue and are
+subject to `commandTimeoutMs`. The image is checked for the selected OS and amd64 architecture
+before creation, and the resolved immutable image ID is persisted before any replacement is
+removed. Subsequent start/restart uses that ID without pulling a newer tag. Windows base-image
+compatibility with the host is additionally enforced by the runtime.
+
+Environment overrides are limited to 32 entries and the request body to 16 KiB. Values are stored
+in local deployment state and returned to authenticated API callers: **do not enter secrets**.
+They are redacted from logs returned for that deployment, but logs can still contain other sensitive
+data. Use trusted images only: arbitrary image execution expands the administrative trust boundary.
+Image archives, file uploads, arbitrary host mounts, custom commands, and registry credential
+entry in the dashboard are not supported.
+
+Example `POST /v1/deployments` body (use `custom` instead of `profile`):
+
+```json
+{
+  "id": "my-nginx",
+  "target": "linux",
+  "linuxHostPort": 18100,
+  "custom": {
+    "linux": {
+      "image": "nginx:stable",
+      "pull": true,
+      "containerPort": 80,
+      "environment": {}
+    }
+  }
+}
+```
+
+Existing lifecycle controls work for custom deployments. The profile editor can change a custom
+deployment's Linux host port, or explicitly switch it to an approved profile. To choose another
+custom image or change custom environment/port settings, delete and recreate the custom deployment.
+Custom writable-layer data is lost on recreation because no persistent volume is automatically mounted.
+
+Mutations return **HTTP 202** with an operation object, `Location: /v1/operations/{id}`, and
+`Retry-After: 1`. Acceptance is not success: poll until terminal. Example terminal response:
+
+```json
+{
+  "id": "12345678-1234-4234-8234-123456789012",
+  "deploymentId": "demo",
+  "action": "create",
+  "target": "both",
+  "status": "succeeded",
+  "createdAt": "2026-12-08T22:00:00.000Z",
+  "finishedAt": "2026-12-08T22:00:02.000Z",
+  "results": [
+    { "platform": "linux", "status": "succeeded", "url": "http://127.0.0.1:18080" },
+    { "platform": "windows", "status": "succeeded", "url": "http://172.20.1.2:8080" }
+  ]
+}
+```
+
+### Graphical dashboard
+
+Starting the management service or Windows executable opens the dashboard and signs you in
+automatically; **no API key entry is needed**. A random launch token in the URL fragment is
+removed from browser history immediately and exchanged for an HttpOnly, SameSite=Strict cookie.
+The token expires after two minutes and can be used only once; opening a new link invalidates
+any previous unused link. Tokens and sessions are kept only in the backend's memory.
+
+Reloading or revisiting the dashboard at `http://127.0.0.1:9090/` (9091 for this machine's
+executable) resumes an existing browser session. Sessions expire after eight hours, on sign-out,
+or when the backend process exits; closing the browser may also clear its session cookie.
+The dashboard's Restart backend button reloads the REST service in the same process, preserving
+sessions. It drains accepted operations, releases and reacquires the state lock, and reloads the
+configuration. The Stop backend button exits the backend process; neither control stops containers.
+Both actions require confirmation in the dashboard.
+After expiry or sign-out, launch the executable again for a fresh automatic sign-in link.
+It authenticates to the existing backend and opens the browser without starting a second backend.
+Source-mode users can still press Enter in their terminal. Do not copy or share a live launch link. The public dashboard
+shell contains no credentials or inventory. All data requests remain authenticated.
+
+The dashboard provides:
+
+- Linux/Windows runtime availability, container inventory, combined platform and state filters, and app links.
+  State choices reflect the reported container states and selections survive inventory polling.
+- Approved profiles and deployment creation for Linux, Windows, or both.
+- Per-deployment edit/add-platform, start, stop, restart, and delete controls with target selection.
+- Destructive-action confirmations, retained-volume notices, bounded log snapshots, and operation history.
+  Clicking **linux logs** or **windows logs** opens a panel directly under that deployment, with
+  separate container output and related management-service events (lifecycle stages, failures,
+  and platform inventory errors). The OS panels are independent, survive polling, and can be
+  closed individually. Click the OS logs button again to refresh the snapshot.
+  Management events retain the latest 1,000 entries in memory across REST-service restarts,
+  but not process exits. Each request returns up to `tail` matching events. If container logs
+  are unavailable, the panel explicitly shows the error alongside available management events.
+- Five-second polling with per-platform failures and partial operation outcomes shown explicitly.
+  Containers that stop or disappear during URL discovery are refreshed or omitted from the
+  snapshot without marking the entire runtime unavailable; other runtime errors remain explicit.
+  Polling pauses after 15 minutes without pointer, keyboard, wheel, or touch input; refresh the
+  page to resume it. This pause does not stop the backend, containers, or expire the session.
+
+Existing manually created containers appear read-only. Only deployments owned by this manager
+can be changed. Desired deployment configuration is distinct from live container state.
+Updates/restarts cause downtime; deletion retains data. Choose a Linux host port not reserved by
+another deployment or host process. Profile choices are filtered by the selected target.
+Application links open in a separate tab and may require the separate task-application key.
+The dashboard has no external scripts, fonts, local/session storage, or third-party UI dependencies.
+The browser stores only an HttpOnly authentication cookie, not the management API key.
+
+### REST contract for the dashboard
+
+External clients continue to authenticate with exactly one `X-Api-Key` header; the key is unchanged.
+Dashboard API requests use a valid session cookie instead. An explicitly supplied invalid or duplicate
+API-key header is rejected even when a valid cookie is present.
+The dashboard assets (`/`, `/dashboard.js`, `/dashboard.css`) are public GET/HEAD resources.
+`GET /healthz` is also public.
+
+| Method | Path | Dashboard authentication |
+| --- | --- | --- |
+| POST | `/v1/session` | Exchanges `{"launchToken":"<one-time token>"}` for a session cookie; exact same-origin `Origin` required. |
+| GET | `/v1/session` | Confirms an existing authenticated session without returning its secret. |
+| DELETE | `/v1/session` | Revokes the session and expires the cookie; exact same-origin `Origin` required. |
+
+`GET /v1/backend` identifies the running REST service instance. Authenticated
+`POST /v1/backend/restart` and `POST /v1/backend/stop` accept a lifecycle action after
+checking an exact same-origin `Origin`; they return HTTP 202 before executing it.
+Restart is a service reload within the same process, not a process replacement.
+`POST /v1/browser` requires a valid API-key header (a dashboard cookie is insufficient) and
+opens a new one-time sign-in link using the server-side Windows browser launcher. It returns
+`{"opened":true}`, never the launch token. The executable uses it when launched again.
+
+Cookie-authenticated mutations require an exact same-origin `Origin`, in addition to the existing
+Host and cross-site checks. Cookies are host-only, restricted to `/v1`, and named per configured
+port. The loopback-only HTTP service cannot depend on `Secure` cookie behavior across browsers;
+never expose this listener through a remote proxy without revisiting TLS and cookie configuration.
+The backend permits up to 32 simultaneous browser sessions; exhausted capacity returns HTTP 429.
+JSON request bodies require `Content-Type: application/json` and are limited to 16 KiB.
+Identifiers/profile names start with a lowercase letter, contain lowercase letters, digits or
+hyphens, and are at most 40 characters. Unknown request fields and duplicate query parameters
+are rejected.
+
+| Method | Route | Input / response |
+| --- | --- | --- |
+| GET | `/healthz` | Management HTTP-process liveness only; does not assert runtime availability. |
+| GET | `/v1/profiles` | Approved profile IDs, platform support, images and port defaults; no secrets. |
+| GET | `/v1/images?platform=linux` | Tagged local images in the configured runtime store as `{"images":["nginx:stable"]}`; platform is required. |
+| GET | `/v1/containers?target=both` | Live normalized inventory, grouped by platform; `target` defaults to `both`. Includes unmanaged containers read-only. Windows inventory is limited to the configured namespace. |
+| GET | `/v1/deployments` | Persisted desired deployment specifications. |
+| POST | `/v1/deployments` | `{"id":"demo","profile":"task-api","target":"both","linuxHostPort":18080}` |
+| GET | `/v1/deployments/{id}` | Desired specification, not proof of a running container. |
+| PATCH | `/v1/deployments/{id}` | `{"target":"linux","linuxHostPort":18081}` or `{"target":"both","profile":"task-api"}`; requires at least one configuration change field. |
+| DELETE | `/v1/deployments/{id}?target=both` | Delete selected containers, retain data volumes. `target` is required. |
+| GET | `/v1/deployments/{id}/containers?target=both` | Live containers for one deployment; missing containers produce empty arrays. |
+| GET | `/v1/deployments/{id}/logs?platform=windows&tail=100` | Container `text` and `management` events (`timestamp`, `level`, `message`, deployment/platform scope). A `containerError` explicitly identifies unavailable container logs without hiding management events. `tail` defaults to 100, range 1–1000; no streaming. |
+| POST | `/v1/deployments/{id}/start` | `{"target":"linux"}` |
+| POST | `/v1/deployments/{id}/stop` | `{"target":"windows"}` |
+| POST | `/v1/deployments/{id}/restart` | `{"target":"both"}` |
+| GET | `/v1/operations` | Persisted operation history, in submission order. |
+| GET | `/v1/operations/{id}` | Queued/running/terminal operation and per-platform results. |
+
+Live inventory response:
+
+```json
+{
+  "runtimes": [
+    { "platform": "linux", "available": true, "containers": [] },
+    {
+      "platform": "windows",
+      "available": false,
+      "containers": [],
+      "error": { "code": "runtime_command_failed", "message": "..." }
+    }
+  ]
+}
+```
+
+Successful inventory entries include container `id`, `name`, `platform`, `image`, `running`,
+`state`, `health`, and `managed`; managed entries may also include `deploymentId` and `url`.
+`health` is the runtime's health-check status or `null` when the image has no health check.
+An inaccessible runtime is explicitly `available:false`, not an empty healthy runtime. Inventory
+uses HTTP 200 even with runtime failures so the GUI can display the other platform's result.
+
+### Lifecycle, failures, and persistence
+
+- One deployment has at most one container per platform. PATCH can add a missing platform when a
+  profile is supplied. Other mutations require all selected platforms to be part of the deployment.
+- Create rejects an existing deployment with 409. Repeating start/stop for an already running/stopped
+  owned container is a no-op. A missing container is a successful stop/delete, but start reports
+  `container_missing`; use restart to recreate it.
+- Updates and restarts **recreate** selected containers, causing downtime. Restart uses a new runtime
+  container ID, which avoids reusing the stale Windows endpoint that previously broke in-place restart.
+  The service never resets HNS, restarts containerd, or modifies unrelated endpoints.
+- Every profile-based deployment/platform has a deterministic, named persistent volume. Delete never removes
+  volumes; delete/recreate with the same deployment ID and management state reuses them.
+  There is deliberately no destructive volume-purge endpoint.
+- Container names and ownership labels include a persisted manager UUID. Only matching owned
+  containers can be mutated; existing manually created containers are not automatically adopted.
+  Retain the management state directory to preserve ownership and data-volume identity.
+- Linux ports are reserved across desired deployments, including stopped/failed ones. An external
+  host-port conflict still produces an explicit runtime failure.
+- Operations are serialized and durably recorded before runtime changes. A second mutation for a
+  busy deployment returns 409. Both-platform operations are **not atomic**: one platform can succeed
+  while the other fails. Terminal states are `succeeded`, `partial`, `failed`, or `interrupted`.
+  Results have `platform`, `status`, and an optional `{code,message}` error.
+- Desired specifications are saved before execution; failed updates can leave the old container
+  running or no replacement. There is no automatic rollback. Compare desired state with live
+  inventory and retry only the failed platform using PATCH or restart.
+- On process recovery, unfinished operations become `interrupted`; the service does not silently
+  replay destructive actions. Inspect live inventory before retrying. State writes are atomic and
+  a heartbeat-backed lock prevents two managers using the same state directory.
+- Shutdown drains accepted operations. CLI commands have configurable time/output limits;
+  profile-based create/update/start/restart wait for an HTTP 2xx response from the configured health path.
+  HTTP liveness does not verify application credentials.
+- Errors use `application/problem+json`: `{"status":409,"code":"deployment_busy","title":"..."}`.
+  Invalid inputs return 400, invalid authentication 401, disallowed Host/Origin 403, missing resources
+  404, conflicts 409, runtime failures 502, unavailable service/environment 503, and health timeout 504.
+  Execution failures appear in the accepted operation rather than changing the original HTTP 202.
+- The service does not return raw runtime inspect objects or profile application environment values.
+  Known profile secret values are redacted from bounded log responses. Container output may contain
+  other sensitive application data; only trusted callers should have the management key.
+
+The dashboard is served from this API's origin; use a same-origin proxy for separate frontend development.
+Cross-origin requests and non-loopback Host headers are rejected; there is no wildcard CORS.
+The management key stays out of the dashboard, URLs, and browser storage. Short-lived launch
+tokens use fragments, never URL queries or backend logs. The API is a local, single-user
+administrative boundary, not a remote multi-user control plane.
+
+## Windows executable packaging
+
+The Windows x64 packaging pipeline embeds the management API, its dependencies, the dashboard,
+and Node.js 24.23.0 into `release/ContainerControl.exe`. The executable's Windows manifest requests
+`requireAdministrator`; Windows asks for UAC consent on launch. The executable uses the Windows
+GUI subsystem, so no backend terminal is shown. It remains a background process, not an Electron
+application or Windows service. The frontend remains a browser URL.
+Use **Stop backend** in the dashboard to exit; closing the browser does not stop the backend.
+General backend diagnostics are written to `backend.log` in the configured data directory,
+rotating at 1 MiB with one previous file (`backend.log.1`). Startup errors use a Windows error
+dialog. Deployment-related logs are also available inline in the dashboard.
+
+Build on Windows x64:
+
+```powershell
+npm.cmd ci
+npm.cmd run management:package
+```
+
+The build requires the declared development dependencies, including the pinned `node` package's
+runtime-install script. That installer creates a hard link inside `node_modules/node`; restrictive
+sandboxes may prevent it. The package command must not be used to circumvent a sandbox denial.
+The host Node installation is not replaced. SEA generation and the executable use the same pinned
+Node runtime. The build downloads that version's public Node.js license text for redistribution
+notices; it does not transmit application code or credentials.
+
+The pipeline smoke-tests the embedded assets before adding the elevation manifest, then verifies
+the final manifest, SEA resource, and activation fuse. `NODE_OPTIONS` execution-argument injection
+is disabled in the executable. Final administrator launch and container access still need verification
+in a normal authorized Windows session; source-mode tests cannot establish UAC behavior.
+
+Outputs:
+
+- `release/ContainerControl.exe`: bundled backend and dashboard.
+- `release/ContainerControl.settings.json`: external, non-secret startup configuration.
+- `release/ContainerControl.exe.sha256`: checksum.
+- `release/THIRD-PARTY-NOTICES.txt`: redistribution notices.
+
+For this machine, the generated settings point to the existing repository's
+`management.config.json`, `data/management-dashboard` state, and
+`data/management/credentials.clixml` credentials, with port **9091**. Existing executable settings
+are preserved on rebuild. No credentials or deployment data are embedded in the binary.
+The settings file has this shape (replace the example paths with actual paths):
+
+```json
+{
+  "port": 9091,
+  "configFile": "C:\\ContainerControl\\management.config.json",
+  "dataDirectory": "C:\\ContainerControlData\\management",
+  "credentialsFile": "C:\\ContainerControlData\\credentials.clixml"
+}
+```
+
+Relative paths are resolved against the settings file's directory, never the launching terminal's
+working directory. You can select another external settings file:
+
+```powershell
+.\release\ContainerControl.exe --settings 'C:\ContainerControl\ContainerControl.settings.json'
+```
+
+Before launching, **stop the existing backend using the same state directory and port**. Do not
+delete an active lock to force startup. Double-click the executable, approve UAC with the **same
+Windows account** that owns the WSLc environment and encrypted CLIXML credentials. Your default
+browser opens the dashboard at `http://127.0.0.1:9091/` and signs in automatically.
+Launch the executable again whenever you need a new sign-in link; an already-running compatible
+backend opens another authenticated browser tab instead of starting a second instance.
+Credential import uses Windows PowerShell and DPAPI; using another
+administrator account does not make the original user's saved credentials decryptable.
+The executable restores the two saved credential entries (`Management__ApiKey` and `TaskApi__Key`)
+without putting them on command lines, and does not change the existing task-app credential.
+
+WSLc, nerdctl, Windows containerd, NAT/CNI, and approved container images remain external prerequisites.
+They are not installed or bundled by this build. Administrator consent does not bypass sandbox
+restrictions or guarantee runtime access.
+
+The generated executable is **unsigned**: it cannot retain Node.js's original signature after
+modification. SmartScreen or enterprise application-control policies may block it. For distribution,
+sign the final executable with your approved code-signing certificate and regenerate the checksum.
+Deploy it, its external profile configuration, and settings into an administrator-controlled directory.
+Do not routinely elevate code or configuration writable by untrusted users. Copying the executable
+to another machine requires updating paths, provisioning credentials for that Windows account, and
+installing the runtime prerequisites; the machine-specific settings are not a portable installer.

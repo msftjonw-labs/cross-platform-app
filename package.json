@@ -10,6 +10,9 @@
     "build": "tsc",
     "check": "tsc -p tsconfig.test.json",
     "start": "node dist/main.js",
+    "management:start": "node dist/management/main.js",
+    "management:dev": "node --watch src/management/main.ts",
+    "management:package": "node scripts/package-management.mjs",
     "dev": "node --watch src/main.ts",
     "test": "npm run check && node --test tests/*.test.ts"
   },
@@ -18,6 +21,10 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "esbuild": "0.28.2",
+    "node": "24.23.0",
+    "postject": "1.0.0-alpha.6",
+    "resedit": "3.1.1",
     "@types/node": "^24.19.4",
     "@types/proper-lockfile": "^4.1.4",
     "typescript": "^7.0.2"

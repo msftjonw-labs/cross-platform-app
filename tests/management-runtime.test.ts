@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { configuration } from "../src/management/models.ts";
+import { CliRuntime, containerName } from "../src/management/runtime.ts";
+import type { Command, Runner } from "../src/management/runtime.ts";
+
+const manager = "12345678-1234-4234-8234-123456789012";
+const secret = "application-secret-not-for-api-responses";
+const config = configuration.parse({
+  namespace: "owned",
+  profiles: {
+    demo: {
+      linux: { image: "app-linux:local", environment: { Api__Key: "APP_KEY" } },
+      windows: { image: "app-windows:local", environment: { Api__Key: "APP_KEY" } }
+    }
+  }
+});
+
+function fixture(owned = true, settings = config) {
+  const commands: Command[] = [];
+  let exists = false;
+  let running = true;
+  const run: Runner = async (command) => {
+    commands.push(command);
+    const windows = command.executable === "nerdctl";
+    const platform = windows ? "windows" : "linux";
+    const args = windows ? command.args.slice(2) : command.args;
+    const name = containerName(manager, "demo", platform);
+    let stdout = "";
+    let stderr = "";
+    switch (args[0]) {
+      case "ps":
+        stdout = exists ? `${JSON.stringify({ ID: "abc123", Names: name })}\n` : "";
+        break;
+      case "inspect":
+        stdout = JSON.stringify([{
+          Id: "abc123", Name: `/${name}`,
+          Config: { Image: "app:local", Env: [`Api__Key=${secret}`], Labels: {
+            "io.cross-platform.management": owned ? manager : "someone-else",
+            "io.cross-platform.deployment": "demo"
+          } },
+          State: { Running: running, Status: running ? "running" : "exited" },
+          NetworkSettings: { Networks: {} }
+        }]);
+        break;
+      case "run": exists = true; break;
+      case "stop": running = false; break;
+      case "start": running = true; break;
+      case "rm": exists = false; break;
+      case "exec": stdout = JSON.stringify(["172.20.1.23"]); break;
+      case "logs": stdout = `Api__Key=${secret}`; stderr = `warning ${secret}`; break;
+    }
+    return { stdout, stderr };
+  };
+  return {
+    commands,
+    setExists: (value: boolean) => { exists = value; },
+    runtime: new CliRuntime(settings, run, { APP_KEY: secret })
+  };
+}
+
+test("runtime commands use approved images, loopback-only Linux ports and Hyper-V Windows isolation", async () => {
+  const { runtime, commands } = fixture();
+  await runtime.validate("linux", { profile: "demo", hostPort: 18080 });
+  await runtime.create("linux", manager, "demo", { profile: "demo", hostPort: 18080 });
+  const linux = commands.find((command) => command.args[0] === "run");
+  assert.ok(linux);
+  assert.equal(linux.executable, "wslc");
+  assert.ok(linux.args.includes("127.0.0.1:18080:8080"));
+  assert.ok(linux.args.includes(`${containerName(manager, "demo", "linux")}-data:/data`));
+  assert.equal(linux.args.at(-1), "app-linux:local");
+  assert.ok(!linux.args.join(" ").includes(secret));
+  assert.equal(linux.env?.Api__Key, secret);
+  const windowsFixture = fixture();
+  await windowsFixture.runtime.create("windows", manager, "demo", { profile: "demo" });
+  const windows = windowsFixture.commands.find((command) => command.args.includes("run"));
+  assert.ok(windows);
+  assert.deepEqual(windows.args.slice(0, 2), ["--namespace", "owned"]);
+  assert.equal(windows.args[windows.args.indexOf("--isolation") + 1], "hyperv");
+  assert.ok(!windows.args.includes("--publish"));
+  assert.ok(windows.args.includes(`${containerName(manager, "demo", "windows")}-data:C:\\data`));
+});
+
+test("inventory normalizes NDJSON and array output without returning environment variables", async () => {
+  const { runtime, setExists } = fixture();
+  setExists(true);
+  const [container] = await runtime.list("linux", manager);
+  assert.equal(container?.managed, true);
+  assert.equal(container?.deploymentId, "demo");
+  assert.ok(!JSON.stringify(container).includes(secret));
+  const arrayRuntime = new CliRuntime(config, async (command) => {
+    assert.ok(command.args.includes("ps"));
+    return { stdout: "[]", stderr: "" };
+  });
+  assert.deepEqual(await arrayRuntime.list("windows", manager), []);
+  const malformed = new CliRuntime(config, async () => ({ stdout: "not-json", stderr: "" }));
+  await assert.rejects(malformed.list("linux", manager), { code: "runtime_output_invalid" });
+});
+
+test("mutation rejects unowned containers and delete never requests volume removal", async () => {
+  const unowned = fixture(false);
+  unowned.setExists(true);
+  for (const action of ["remove", "start", "stop"] as const) {
+    await assert.rejects(unowned.runtime[action]("linux", manager, "demo"), { code: "ownership_conflict" });
+  }
+  assert.ok(!unowned.commands.some((command) => ["rm", "stop", "start"].includes(command.args[0] ?? "")));
+  const owned = fixture();
+  owned.setExists(true);
+  await owned.runtime.remove("windows", manager, "demo");
+  const mutations = owned.commands.filter((command) => command.args.includes("rm") || command.args.includes("stop"));
+  assert.equal(mutations.length, 2);
+  assert.ok(mutations.every((command) => !command.args.includes("--volumes") && !command.args.includes("-v")));
+});
+
+test("Windows endpoint discovery handles empty nerdctl network settings and logs redact profile secrets", async () => {
+  const { runtime, setExists, commands } = fixture();
+  setExists(true);
+  assert.equal(await runtime.address("windows", manager, "demo", { profile: "demo" }), "http://172.20.1.23:8080");
+  assert.ok(commands.some((command) => command.args.includes("exec")));
+  const logs = await runtime.logs("windows", manager, "demo", 25);
+  assert.ok(!logs.includes(secret));
+  assert.equal(logs.split("[REDACTED]").length, 3);
+  assert.ok(commands.some((command) => command.args.includes("--tail") && command.args.includes("25")));
+});
+
+test("preflight rejects missing environment values and missing images without starting a container", async () => {
+  const commands: Command[] = [];
+  const runtime = new CliRuntime(config, async (command) => {
+    commands.push(command);
+    throw new Error("image unavailable");
+  }, {});
+  await assert.rejects(runtime.validate("linux", { profile: "demo" }), { code: "missing_environment" });
+  assert.equal(commands.length, 0);
+  const imageRuntime = new CliRuntime(config, async (command) => {
+    commands.push(command);
+    throw new Error("image unavailable");
+  }, { APP_KEY: secret });
+  await assert.rejects(imageRuntime.validate("windows", { profile: "demo" }), /image unavailable/);
+  assert.deepEqual(commands[0]?.args.slice(2), ["image", "inspect", "app-windows:local"]);
+  assert.ok(!commands.some((command) => command.args.includes("run")));
+});
+
+test("local image listing handles runtime formats and removes untagged and duplicate entries", async () => {
+  const rows = [
+    { Repository: "registry.example.com/app", Tag: "v1" },
+    { Repository: "<none>", Tag: "<none>" },
+    { Repository: "registry.example.com/app", Tag: "v1" },
+    { Repository: "app", Tag: "latest" }
+  ];
+  for (const platform of ["linux", "windows"] as const) {
+    const runtime = new CliRuntime(config, async (command) => {
+      assert.deepEqual(command.args.slice(platform === "windows" ? 2 : 0), ["images", "--format", "json"]);
+      return { stdout: platform === "linux" ? rows.map((row) => JSON.stringify(row)).join("\n") : JSON.stringify(rows), stderr: "" };
+    });
+    assert.deepEqual(await runtime.images(platform), ["app:latest", "registry.example.com/app:v1"]);
+  }
+});
+
+test("generic images are pulled and validated before creation, pinned, and run without task-app assumptions", async () => {
+  const digest = `sha256:${"a".repeat(64)}`;
+  const commands: Command[] = [];
+  const settings = configuration.parse({ ...config, wslcSession: "selected-session" });
+  const runtime = new CliRuntime(settings, async (command) => {
+    commands.push(command);
+    if (command.args.includes("inspect")) return { stdout: JSON.stringify([{ Id: digest, Os: "linux", Architecture: "amd64" }]), stderr: "" };
+    return { stdout: "", stderr: "" };
+  });
+  const instance = {
+    custom: { image: "nginx:stable", pull: true, containerPort: 80, environment: { MODE: "demo", PATH: "/custom" } }, hostPort: 18100
+  };
+  assert.equal(await runtime.validate("linux", instance), digest);
+  assert.deepEqual(commands[0]?.args, ["--session", "selected-session", "pull", "--quiet", "nginx:stable"]);
+  await runtime.create("linux", manager, "demo", { ...instance, custom: { ...instance.custom, resolvedImage: digest } });
+  const run = commands.find((command) => command.args.includes("run"))!;
+  assert.equal(run.args.at(-1), digest);
+  assert.ok(run.args.includes("127.0.0.1:18100:80"));
+  assert.ok(run.args.includes("MODE=demo"));
+  assert.ok(run.args.includes("PATH=/custom"));
+  assert.equal(run.env, undefined, "Container environment must not override the host CLI environment.");
+  assert.ok(!run.args.some((arg) => /Storage__Directory|PORT=|Api__Key|dist\/main|restart/.test(arg)));
+  assert.ok(!run.args.includes("--volume"));
+  commands.length = 0;
+  await runtime.validate("linux", { ...instance, custom: { ...instance.custom, resolvedImage: digest } });
+  assert.ok(!commands.some((command) => command.args.includes("pull")));
+});
+
+test("custom-image preflight rejects the wrong OS or architecture", async () => {
+  for (const metadata of [
+    { Os: "windows", Architecture: "amd64" },
+    { Os: "linux", Architecture: "arm64" }
+  ]) {
+    const runtime = new CliRuntime(config, async () => ({
+      stdout: JSON.stringify({ ...metadata, Id: `sha256:${"a".repeat(64)}` }), stderr: ""
+    }));
+    await assert.rejects(runtime.validate("linux", { custom: { image: "app:v1", pull: false, environment: {} } }), { code: "incompatible_image" });
+  }
+});
+
+test("generic Windows images keep Hyper-V isolation and need no Node executable or HTTP health endpoint", async () => {
+  const { runtime, commands, setExists } = fixture();
+  const instance = { custom: { image: "app:windows", pull: false, environment: {} } };
+  await runtime.create("windows", manager, "demo", instance);
+  setExists(true);
+  assert.equal(await runtime.ready("windows", manager, "demo", instance), undefined);
+  const run = commands.find((command) => command.args.includes("run"))!;
+  assert.ok(run.args.includes("hyperv"));
+  assert.ok(!run.args.includes("--volume"));
+  assert.ok(!commands.some((command) => command.args.includes("exec")));
+});
+
+test("readiness waits for HTTP success and reports an explicit health timeout", async (t) => {
+  const { runtime, setExists } = fixture();
+  setExists(true);
+  let probes = 0;
+  const probe = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: ++probes === 1 ? 503 : 200 }));
+  assert.equal(await runtime.ready("linux", manager, "demo", { profile: "demo", hostPort: 18080 }), "http://127.0.0.1:18080");
+  assert.equal(probes, 2);
+  const fastFixture = fixture(true, configuration.parse({ ...config, healthTimeoutMs: 1000 }));
+  fastFixture.setExists(true);
+  probe.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+  const start = Date.now();
+  await assert.rejects(fastFixture.runtime.ready("linux", manager, "demo", { profile: "demo", hostPort: 18080 }), { code: "health_timeout" });
+  assert.ok(Date.now() - start >= 1000);
+});
