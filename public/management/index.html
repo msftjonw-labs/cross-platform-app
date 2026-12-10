@@ -3,21 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Container Control</title>
+  <title>Local Container Management</title>
   <link rel="stylesheet" href="/dashboard.css">
   <script type="module" src="/dashboard.js"></script>
 </head>
 <body>
   <header>
-    <a class="brand" href="/">Container Control<span>WSLc + nerdctl / containerd</span></a>
-    <div class="toolbar"><span id="connection">Disconnected</span><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
+    <a class="brand" href="/">Local Container Management<span>WSLc + nerdctl / containerd</span></a>
+    <div class="toolbar"><span id="connection">Disconnected</span><button id="show-history" class="secondary" aria-haspopup="dialog" aria-controls="operation-history" hidden>Operation history</button><button id="restart-backend" class="secondary" hidden>Restart backend</button><button id="stop-backend" class="secondary" hidden>Stop backend</button><button id="disconnect" class="secondary" hidden>Sign out</button></div>
   </header>
   <main>
     <section id="login" class="panel welcome">
       <p class="eyebrow">LOCAL CONTAINER WORKSPACE</p>
       <h1>Two platforms.<br>One control plane.</h1>
       <p>Inspect Linux and Windows containers, manage deployments, and track every operation.</p>
-      <p class="muted">The application opens a secure sign-in link automatically. No API key entry is needed. If your session has expired or you signed out, launch Container Control again to open a new link.</p>
+      <p class="muted">The application opens a secure sign-in link automatically. No API key entry is needed. If your session has expired or you signed out, launch Local Container Management again to open a new link.</p>
       <button id="reconnect" type="button">Reconnect existing session</button>
     </section>
     <p id="message" role="status" aria-live="polite"></p>
@@ -28,90 +28,83 @@
       </div>
       <p id="updated" class="muted">Waiting for inventory.</p>
       <section id="runtimes" class="runtime-grid" aria-label="Runtime status"></section>
-      <section class="panel">
-        <div class="heading"><h2>Container inventory</h2><div class="toolbar"><label class="inline">Platform
+      <section id="inventory" class="panel" aria-labelledby="inventory-title">
+        <div class="heading"><h2 id="inventory-title">Container inventory</h2><div class="toolbar"><span id="deployment-count" class="muted"></span><label class="inline">Platform
           <select id="filter"><option value="both">Both platforms</option><option value="linux">Linux / WSLc</option><option value="windows">Windows / nerdctl</option></select>
         </label><label class="inline">State
           <select id="state-filter"><option value="">All states</option></select>
         </label></div></div>
-        <p class="muted">All visible containers are listed. Unmanaged containers are read-only. Windows inventory uses the configured namespace.</p>
-        <div class="table-wrap"><table><thead><tr><th>Name / ID</th><th>Platform</th><th>Image</th><th>State / health</th><th>Ownership</th><th>Application</th></tr></thead><tbody id="containers"></tbody></table></div>
+        <p class="muted">Manage deployments alongside their live container details and logs. Actions target only platforms shown by the filters. Other containers are read-only. Windows inventory uses the configured namespace.</p>
+        <p class="muted">Updates and restarts recreate selected containers and cause downtime. Deleting containers retains their data volumes. Missing containers remain listed under their deployment so you can recreate them with Restart.</p>
+        <div id="deployments"></div>
+        <div id="other-containers" hidden><h3>Other containers (read-only)</h3><div id="containers"></div></div>
+        <p id="inventory-empty" class="empty" hidden></p>
       </section>
-      <div class="layout">
-        <aside>
-          <section class="panel">
-            <h2>Create deployment</h2>
-            <form id="create-form">
-              <fieldset id="create-fields" disabled>
-                <label for="deployment-id">Deployment Name (Required)</label>
-                <input id="deployment-id" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40" placeholder="my-workspace">
-                <label for="create-target">Target</label>
-                <select id="create-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
-                <label for="create-profile">Approved profile</label><select id="create-profile" required></select>
-                <label for="create-port">Linux host port (optional)</label><input id="create-port" type="number" min="1024" max="65535" placeholder="Profile default">
-                <p class="muted">Linux binds to localhost. Windows uses a private NAT address. Each platform gets its own retained data volume.</p>
-                <button type="submit">Create deployment</button>
-              </fieldset>
-            </form>
-          </section>
-          <section class="panel">
-            <h2>Launch custom images</h2>
-            <p class="muted">Run trusted images only. Images use their own entrypoint and command; task-app settings and data volumes are not injected.</p>
-            <form id="custom-form">
-              <label for="custom-id">Deployment Name (Required)</label>
-              <input id="custom-id" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40">
-              <label for="custom-target">Target</label>
-              <select id="custom-target"><option value="linux">Linux only</option><option value="windows">Windows only</option><option value="both">Linux + Windows</option></select>
-              <fieldset id="custom-linux">
-                <legend>Linux image</legend>
-                <label for="linux-image">Local image or registry reference</label>
-                <input id="linux-image" list="linux-images" required maxlength="256" placeholder="nginx:stable">
-                <datalist id="linux-images"></datalist>
-                <button id="load-linux-images" type="button" class="secondary">Load local Linux images</button>
-                <label for="linux-pull">Image source</label>
-                <select id="linux-pull"><option value="local">Use local image</option><option value="pull">Pull from registry before first launch</option></select>
-                <label for="linux-container-port">Container TCP port (optional)</label><input id="linux-container-port" type="number" min="1" max="65535">
-                <label for="custom-host-port">Localhost TCP port (required when publishing)</label><input id="custom-host-port" type="number" min="1024" max="65535">
-                <label for="linux-environment">Environment variables (KEY=value, one per line)</label><textarea id="linux-environment" rows="3"></textarea>
-              </fieldset>
-              <fieldset id="custom-windows" hidden disabled>
-                <legend>Windows image</legend>
-                <label for="windows-image">Local image or registry reference</label>
-                <input id="windows-image" list="windows-images" required maxlength="256" placeholder="registry.example.com/app:windows">
-                <datalist id="windows-images"></datalist>
-                <button id="load-windows-images" type="button" class="secondary">Load local Windows images</button>
-                <label for="windows-pull">Image source</label>
-                <select id="windows-pull"><option value="local">Use local image</option><option value="pull">Pull from registry before first launch</option></select>
-                <label for="windows-container-port">Application TCP port (optional, private NAT)</label><input id="windows-container-port" type="number" min="1" max="65535">
-                <label for="windows-environment">Environment variables (KEY=value, one per line)</label><textarea id="windows-environment" rows="3"></textarea>
-              </fieldset>
-              <p class="muted">Environment values are saved in local deployment state: do not enter secrets. Registry authentication uses the runtime's existing login. Pulls can take up to the configured command timeout. Custom image readiness checks running state, not HTTP health. Windows links require an IP address reported by the runtime.</p>
-              <button id="custom-submit" type="submit">Launch custom deployment</button>
-            </form>
-          </section>
-          <section class="panel"><h2>Approved profiles</h2><div id="profiles"></div></section>
-        </aside>
-        <section class="panel">
-          <div class="heading"><h2>Managed deployments</h2><span id="deployment-count" class="muted"></span></div>
-          <p class="muted">Updates and restarts recreate selected containers and cause downtime. Deleting containers retains their data volumes.</p>
-          <div id="deployments"></div>
-        </section>
-      </div>
+      <section id="image-list" class="panel" aria-labelledby="image-list-title">
+        <div class="heading"><h2 id="image-list-title">Container images</h2><button id="open-build" type="button" class="secondary" aria-haspopup="dialog" aria-controls="project-builder">Build and import project</button></div>
+        <p class="muted">Create deployments from configured or successfully imported images. When several entries are available, select one to see its details.</p>
+        <div id="image-choice" hidden><label for="image-selector">Container images</label><select id="image-selector"></select></div>
+        <div id="profiles"></div>
+        <div id="builds" aria-live="polite"></div>
+      </section>
       <section class="panel">
-        <div class="heading"><h2>Operation history</h2><span class="muted">Auto-refresh every 5 seconds</span></div>
-        <p class="muted">Accepted is not completed. Combined operations may partially succeed; inspect each platform's result.</p>
-        <div id="operations"></div>
+        <h2>Create deployment</h2>
+        <form id="create-form">
+          <fieldset id="create-fields" disabled>
+            <label for="deployment-id">Deployment Name (Required)</label>
+            <input id="deployment-id" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40" placeholder="my-workspace">
+            <label for="create-target">Target</label>
+            <select id="create-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
+            <label for="create-profile">Container images</label><select id="create-profile" required></select>
+            <p id="create-availability" class="muted" role="status" hidden>No listed entry supports this target. Choose another target or build/import compatible Container images.</p>
+            <p id="create-notes" class="muted">Linux uses the configured default localhost port. Windows uses a private NAT address. Configured task-app images use retained data volumes.</p>
+            <button id="create-submit" type="submit">Create deployment</button>
+          </fieldset>
+        </form>
       </section>
     </div>
+    <dialog id="operation-history" aria-labelledby="history-title">
+      <div class="heading"><h2 id="history-title">Operation history</h2><div class="toolbar"><button id="clear-history" type="button" class="danger">Clear history</button><button id="close-history" type="button" class="secondary">Close history</button></div></div>
+      <p class="muted">Clear history removes completed deployment and build records only. Queued and running work, deployments, and images are retained.</p>
+      <p class="muted">Auto-refresh every 5 seconds while dashboard polling is active.</p>
+      <p class="muted">Accepted is not completed. Combined operations may partially succeed; inspect each platform's result.</p>
+      <div id="operations"></div>
+    </dialog>
     <dialog id="editor">
       <form id="edit-form">
         <h2 id="edit-title">Update deployment</h2>
-        <p class="muted">Selected containers will be recreated. A profile is required when adding a platform.</p>
+        <p class="muted">Selected containers will be recreated. Select Container images when adding a platform.</p>
         <label for="edit-target">Target</label><select id="edit-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
-        <label for="edit-profile">Approved profile</label><select id="edit-profile"><option value="">Keep existing profiles</option></select>
-        <label for="edit-port">Linux host port (optional)</label><input id="edit-port" type="number" min="1024" max="65535" placeholder="Keep existing / profile default">
+        <label for="edit-profile">Container images</label><select id="edit-profile"><option value="">Keep existing images</option></select>
+        <label for="edit-port">Linux host port (optional)</label><input id="edit-port" type="number" min="1024" max="65535" placeholder="Keep existing / image list default">
         <p id="edit-error" role="alert"></p>
         <div class="toolbar"><button id="save-edit" type="submit">Apply update</button><button id="cancel-edit" type="button" class="secondary">Cancel</button></div>
+      </form>
+    </dialog>
+    <dialog id="project-builder" aria-labelledby="build-title">
+      <form id="build-form">
+        <h2 id="build-title">Build and import project</h2>
+        <p class="muted">Choose a trusted project folder on this Windows computer. Inspection detects TypeScript/Node.js, Rust, and Dockerfiles; other languages work with suitable Dockerfiles. Ask your IDE agent to prepare each OS-specific Dockerfile and .dockerignore. Files required by the app should be copied into its image by the Dockerfile. This wizard does not call an AI model or generate application code.</p>
+        <label for="build-directory">Local project folder</label><input id="build-directory" required placeholder="C:\Projects\my-app">
+        <button id="inspect-project" type="button" class="secondary">Inspect project</button>
+        <p id="project-inspection" class="muted" role="status">Inspect a project before building.</p>
+        <label for="build-name">Container images name (Required)</label><input id="build-name" required pattern="[a-z][a-z0-9\-]{0,39}" maxlength="40" placeholder="my-app-v1">
+        <label for="build-target">Target</label><select id="build-target"><option value="both">Linux + Windows</option><option value="linux">Linux only</option><option value="windows">Windows only</option></select>
+        <fieldset id="build-linux">
+          <legend>Linux build</legend>
+          <label for="linux-builder">Configured BuildKit builder name</label><input id="linux-builder" required maxlength="128" placeholder="my-linux-builder">
+          <label for="linux-dockerfile">Dockerfile path relative to project</label><input id="linux-dockerfile" required placeholder="Dockerfile.linux">
+          <label for="linux-build-port">Application TCP port (optional)</label><input id="linux-build-port" type="number" min="1" max="65535">
+        </fieldset>
+        <fieldset id="build-windows">
+          <legend>Windows build</legend>
+          <label for="windows-builder">Configured BuildKit builder name</label><input id="windows-builder" required maxlength="128" placeholder="my-windows-builder">
+          <label for="windows-dockerfile">Dockerfile path relative to project</label><input id="windows-dockerfile" required placeholder="Dockerfile.windows">
+          <label for="windows-build-port">Application TCP port (optional, private NAT)</label><input id="windows-build-port" type="number" min="1" max="65535">
+        </fieldset>
+        <p class="muted">Builders must already exist and support the selected OS/amd64 and Docker archive export. Windows BuildKit support depends on the configured Windows builder. Builds execute project instructions and send the context to that builder: review Dockerfiles and .dockerignore, and exclude secrets. The app does not install or switch builders. Imports go to the configured WSLc session or nerdctl namespace and do not start containers.</p>
+        <p id="build-error" role="alert"></p>
+        <div class="toolbar"><button id="submit-build" type="submit" disabled>Build and import</button><button id="close-build" type="button" class="secondary">Close</button></div>
       </form>
     </dialog>
   </main>

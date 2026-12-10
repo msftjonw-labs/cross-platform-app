@@ -7,9 +7,9 @@ export function showStartupError(message: string): Promise<void> {
   return new Promise((resolve, reject) => {
     execFile(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
       "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:ContainerControl__Error, 'Container Control', 'OK', 'Error')"
+      "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show($env:ContainerControl__Error, 'Local Container Management', 'OK', 'Error')"
     ], { windowsHide: true, env: { ...process.env, ContainerControl__Error: message } }, (error) => {
-      if (error) reject(new Error("Cannot display the Container Control error dialog."));
+      if (error) reject(new Error("Cannot display the Local Container Management error dialog."));
       else resolve();
     });
   });
@@ -29,10 +29,10 @@ export function installDiagnostics(directory: string): void {
         }
         appendFileSync(path, `${new Date().toISOString()} [${level}] ${format(...values)}\n`, "utf8");
       } catch {
-        originalError("Cannot write Container Control backend diagnostics.");
+        originalError("Cannot write Local Container Management backend diagnostics.");
         if (!notified) {
           notified = true;
-          void showStartupError("Container Control cannot write backend.log in its configured data directory. Check disk space and permissions.")
+          void showStartupError("Local Container Management cannot write backend.log in its configured data directory. Check disk space and permissions.")
             .catch((error: unknown) => originalError(error instanceof Error ? error.message : "Error notification failed."));
         }
       }

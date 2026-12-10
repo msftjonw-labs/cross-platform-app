@@ -116,7 +116,7 @@ async function licenseNotices(inputs, runtime) {
     const end = index + (name.startsWith("@") ? 3 : 2);
     packageRoots.add(resolve(root, ...parts.slice(0, end)));
   }
-  const notices = ["Container Control - bundled dependency licenses\n"];
+  const notices = ["Local Container Management - bundled dependency licenses\n"];
   for (const directory of [...packageRoots].sort()) {
     const files = (await readdir(directory)).filter((name) => /^licen[cs]e(?:[.-].*)?$/i.test(name));
     if (!files.length) throw new Error(`Missing license notice for ${relative(root, directory)}.`);

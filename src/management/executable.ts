@@ -67,7 +67,7 @@ async function main(): Promise<void> {
 
 void main().catch(async (error: unknown) => {
   const message = error instanceof Error ? error.message : "Unknown startup error.";
-  console.error("Container Control startup failed:", message);
+  console.error("Local Container Management startup failed:", message);
   try {
     await showStartupError(`${message}\n\nCheck the settings and backend.log in the configured data directory. If an older backend is running, stop it before launching this version.`);
   } catch (notificationError) {

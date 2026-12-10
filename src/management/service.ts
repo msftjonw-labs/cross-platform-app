@@ -1,10 +1,31 @@
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:net";
 import { ManagementError, platforms, publicError } from "./models.ts";
-import type { Action, Configuration, CreateDeployment, Deployment, Instance, Operation, Platform, Target, UpdateDeployment } from "./models.ts";
+import type { Action, BuildProject, Configuration, CreateDeployment, Deployment, ImportedImage, Instance, Operation, Platform, ProjectBuild, Target, UpdateDeployment } from "./models.ts";
 import { containerName } from "./runtime.ts";
 import type { ContainerView, Runtime } from "./runtime.ts";
 import { ManagementStore } from "./store.ts";
 import { ManagementEvents } from "./events.ts";
+import { inspectLocalProject } from "./projects.ts";
+import type { ProjectBuilder } from "./projects.ts";
+
+async function availableLinuxPort(reserved: ReadonlySet<number>): Promise<number> {
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => {
+      probe.once("error", () => reject(new ManagementError(503, "port_allocation_failed", "Unable to allocate a Linux localhost port.")));
+      probe.listen({ host: "127.0.0.1", port: 0, exclusive: true }, resolve);
+    });
+    const address = probe.address();
+    await new Promise<void>((resolve, reject) => {
+      probe.close((error) => error
+        ? reject(new ManagementError(503, "port_allocation_failed", "Unable to release the Linux localhost port probe."))
+        : resolve());
+    });
+    if (address && typeof address !== "string" && address.port >= 1024 && !reserved.has(address.port)) return address.port;
+  }
+  throw new ManagementError(503, "port_allocation_failed", "Unable to find an available, unreserved Linux localhost port. Retry the deployment.");
+}
 
 export class ManagementService {
   private queue: Promise<void> = Promise.resolve();
@@ -14,28 +35,36 @@ export class ManagementService {
   private readonly runtime: Runtime;
   private readonly onFatal: (error: unknown) => void;
   private readonly events: ManagementEvents;
+  private readonly builder: ProjectBuilder | undefined;
 
   constructor(
     config: Configuration,
     store: ManagementStore,
     runtime: Runtime,
     onFatal: (error: unknown) => void = (error) => console.error("Management persistence failed:", error),
-    events = new ManagementEvents()
+    events = new ManagementEvents(), builder?: ProjectBuilder
   ) {
     this.config = config;
     this.store = store;
     this.runtime = runtime;
     this.onFatal = onFatal;
     this.events = events;
+    this.builder = builder;
   }
 
-  profiles() {
-    return Object.entries(this.config.profiles).map(([id, profile]) => ({
-      id, description: profile.description,
+  async profiles() {
+    const saved = await this.store.read();
+    return [...Object.entries(this.config.profiles).map(([id, profile]) => ({
+      id, kind: "profile", description: profile.description,
       platforms: (["linux", "windows"] as const).filter((value) => profile[value] !== undefined),
       linux: profile.linux ? { image: profile.linux.image, containerPort: profile.linux.containerPort, hostPort: profile.linux.hostPort } : undefined,
       windows: profile.windows ? { image: profile.windows.image, containerPort: profile.windows.containerPort, isolation: "hyperv" } : undefined
-    }));
+    })), ...Object.entries(saved.catalog).map(([id, image]) => ({
+      id, kind: "imported", description: image.description,
+      platforms: (["linux", "windows"] as const).filter((platform) => image[platform] !== undefined),
+      linux: image.linux ? { image: image.linux.image, containerPort: image.linux.containerPort } : undefined,
+      windows: image.windows ? { image: image.windows.image, containerPort: image.windows.containerPort } : undefined
+    }))];
   }
 
   images(platform: Platform): Promise<string[]> {
@@ -56,16 +85,108 @@ export class ManagementService {
     return (await this.store.read()).operations;
   }
 
+  async clearHistory() {
+    return this.store.change((state) => {
+      const before = state.operations.length + state.builds.length;
+      state.operations = state.operations.filter((entry) => ["queued", "running"].includes(entry.status));
+      state.builds = state.builds.filter((entry) => ["queued", "running"].includes(entry.status));
+      const retained = state.operations.length + state.builds.length;
+      return { cleared: before - retained, retained };
+    });
+  }
+
+  async builds(): Promise<ProjectBuild[]> { return (await this.store.read()).builds; }
+
+  async build(input: BuildProject): Promise<ProjectBuild> {
+    if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The backend is stopping.");
+    if (!this.builder) throw new ManagementError(503, "build_unavailable", "Project builds are unavailable in this backend.");
+    const inspected = await inspectLocalProject(input.projectDirectory);
+    const normalized = { ...input, projectDirectory: inspected.directory };
+    const build = await this.store.change((state) => {
+      if (Object.hasOwn(this.config.profiles, input.id)) throw new ManagementError(409, "image_exists", "This name belongs to a configured image. Choose a new image name.");
+      if (state.builds.some((entry) => entry.imageId === input.id && ["queued", "running"].includes(entry.status))) {
+        throw new ManagementError(409, "build_busy", "A build for this image name is already in progress.");
+      }
+      if (platforms(input.target).some((platform) => state.catalog[input.id]?.[platform])) {
+        throw new ManagementError(409, "image_exists", "A selected platform is already imported. Choose a new image name, or select only a failed/missing platform.");
+      }
+      const next: ProjectBuild = {
+        id: randomUUID(), imageId: input.id, projectDirectory: inspected.directory,
+        target: input.target, input: normalized, status: "queued", createdAt: new Date().toISOString(),
+        results: platforms(input.target).map((platform) => ({ platform, status: "pending", stage: "queued" }))
+      };
+      state.builds.push(next);
+      return next;
+    });
+    const task = this.queue.then(() => this.executeBuild(build));
+    this.queue = task.catch((error: unknown) => { this.accepting = false; this.onFatal(error); });
+    return build;
+  }
+
+  private async executeBuild(build: ProjectBuild): Promise<void> {
+    if (!this.accepting) return;
+    await this.store.change((state) => {
+      const saved = state.builds.find((entry) => entry.id === build.id);
+      if (!saved) throw new Error("Queued project build is missing.");
+      saved.status = "running";
+    });
+    for (const platform of platforms(build.target)) {
+      let image: NonNullable<ImportedImage["linux"]> | undefined;
+      let failure: ReturnType<typeof publicError> | undefined;
+      try {
+        if (!this.builder) throw new ManagementError(503, "build_unavailable", "Project builder is unavailable.");
+        image = await this.builder.build(build.input, platform, async (stage) => {
+          await this.store.change((state) => {
+            const result = state.builds.find((entry) => entry.id === build.id)?.results.find((entry) => entry.platform === platform);
+            if (!result) throw new Error("Project build result is missing.");
+            result.stage = stage;
+          });
+        });
+      } catch (error) {
+        failure = publicError(error);
+        console.error(`Project build ${build.imageId}/${platform} failed (${failure.code}).`);
+      }
+      await this.store.change((state) => {
+        const saved = state.builds.find((entry) => entry.id === build.id);
+        const result = saved?.results.find((entry) => entry.platform === platform);
+        if (!saved || !result) throw new Error("Project build result is missing.");
+        result.status = failure ? "failed" : "succeeded";
+        result.stage = failure ? "failed" : "ready";
+        result.error = failure;
+        if (image) {
+          const entry = state.catalog[build.imageId] ?? { description: "Built and imported from a local project." };
+          entry[platform] = image;
+          state.catalog[build.imageId] = entry;
+        }
+      });
+    }
+    await this.store.change((state) => {
+      const saved = state.builds.find((entry) => entry.id === build.id);
+      if (!saved) throw new Error("Project build is missing.");
+      const succeeded = saved.results.filter((entry) => entry.status === "succeeded").length;
+      saved.status = succeeded === saved.results.length ? "succeeded" : succeeded ? "partial" : "failed";
+      saved.finishedAt = new Date().toISOString();
+    });
+  }
+
   async operation(id: string): Promise<Operation> {
     const operation = (await this.store.read()).operations.find((entry) => entry.id === id);
     if (!operation) throw new ManagementError(404, "operation_not_found", "Operation does not exist.");
     return operation;
   }
 
-  private instance(profileId: string, platform: Platform, previous?: Instance, hostPort?: number): Instance {
+  private instance(profileId: string, platform: Platform, previous?: Instance, hostPort?: number, imported?: ImportedImage): Instance {
+    if (imported?.[platform]) {
+      const custom = imported[platform];
+      if (platform === "linux" && !custom.containerPort && hostPort !== undefined) {
+        throw new ManagementError(400, "missing_container_port", "This imported image has no configured container port.");
+      }
+      const port = platform === "linux" && custom.containerPort ? hostPort ?? previous?.hostPort : undefined;
+      return { catalogId: profileId, custom, ...(port === undefined ? {} : { hostPort: port }) };
+    }
     const profile = this.config.profiles[profileId];
     if (!profile || !profile[platform]) {
-      throw new ManagementError(400, "unsupported_profile", `Profile '${profileId}' does not support ${platform}.`);
+      throw new ManagementError(400, "unsupported_profile", `Container images entry '${profileId}' is unavailable for ${platform}.`);
     }
     return {
       profile: profileId,
@@ -87,14 +208,14 @@ export class ManagementService {
 
   private async submit(
     id: string, action: Action, target: Target,
-    input?: { profile?: string; linuxHostPort?: number; custom?: CreateDeployment["custom"] }
+    input?: { profile?: string; linuxHostPort?: number }
   ): Promise<Operation> {
     if (!this.accepting) throw new ManagementError(503, "service_unavailable", "The management service is stopping or requires recovery.");
     if (target === "windows" && input?.linuxHostPort !== undefined) {
       throw new ManagementError(400, "invalid_port_target", "linuxHostPort requires a Linux target.");
     }
     const selected = platforms(target);
-    const operation = await this.store.change((state) => {
+    const operation = await this.store.change(async (state) => {
       if (state.operations.some((entry) => entry.deploymentId === id && ["queued", "running"].includes(entry.status))) {
         throw new ManagementError(409, "deployment_busy", "Another operation is in progress for this deployment.");
       }
@@ -109,13 +230,6 @@ export class ManagementService {
       for (const platform of selected) {
         const previous = deployment.instances[platform];
         if (action === "create" || action === "update") {
-          const custom = input?.custom?.[platform];
-          if (custom) {
-            deployment.instances[platform] = {
-              custom, ...(platform === "linux" && input?.linuxHostPort !== undefined ? { hostPort: input.linuxHostPort } : {})
-            };
-            continue;
-          }
           if (previous?.custom && !input?.profile) {
             if (input?.linuxHostPort !== undefined) {
               if (!previous.custom.containerPort) throw new ManagementError(400, "missing_container_port", "This custom image has no configured container port.");
@@ -124,8 +238,14 @@ export class ManagementService {
             continue;
           }
           const profileId = input?.profile ?? previous?.profile;
-          if (!profileId) throw new ManagementError(400, "profile_required", `Specify a profile to add ${platform}.`);
-          deployment.instances[platform] = this.instance(profileId, platform, previous, input?.linuxHostPort);
+          if (!profileId) throw new ManagementError(400, "profile_required", `Select an entry from Container images to add ${platform}.`);
+          const instance = this.instance(profileId, platform, previous, input?.linuxHostPort, state.catalog[profileId]);
+          if (platform === "linux" && instance.custom?.containerPort && instance.hostPort === undefined) {
+            const reserved = new Set(state.deployments.flatMap((entry) =>
+              entry.instances.linux?.hostPort === undefined ? [] : [entry.instances.linux.hostPort]));
+            instance.hostPort = await availableLinuxPort(reserved);
+          }
+          deployment.instances[platform] = instance;
         } else if (!previous) {
           throw new ManagementError(400, "platform_not_deployed", `Deployment does not include ${platform}.`);
         }

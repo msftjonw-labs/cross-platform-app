@@ -8,6 +8,10 @@ let idle = false;
 let lastActivity = Date.now();
 let refreshTask;
 let profiles = [];
+let profileSignature = "";
+let builds = [];
+let inspectedDirectory;
+let buildSubmitting = false;
 let deployments = [];
 let operations = [];
 let runtimes = [];
@@ -41,6 +45,10 @@ function disconnect() {
   idle = false;
   refreshTask = undefined;
   profiles = [];
+  profileSignature = "";
+  builds = [];
+  inspectedDirectory = undefined;
+  buildSubmitting = false;
   deployments = [];
   operations = [];
   runtimes = [];
@@ -53,13 +61,16 @@ function disconnect() {
   $("disconnect").hidden = true;
   $("restart-backend").hidden = true;
   $("stop-backend").hidden = true;
+  $("show-history").hidden = true;
   $("connection").textContent = "Disconnected";
   $("editor").close();
-  for (const id of ["runtimes", "containers", "deployments", "operations", "profiles"]) $(id).replaceChildren();
-  for (const platform of ["linux", "windows"]) {
-    $(`${platform}-images`).replaceChildren();
-    $(`${platform}-environment`).value = "";
-  }
+  $("operation-history").close();
+  $("project-builder").close();
+  $("build-directory").value = "";
+  $("project-inspection").textContent = "Inspect a project before building.";
+  $("build-error").textContent = "";
+  configureBuild();
+  for (const id of ["runtimes", "containers", "deployments", "operations", "profiles", "image-selector", "builds"]) $(id).replaceChildren();
   message("");
 }
 
@@ -90,7 +101,7 @@ async function api(path, method = "GET", data) {
   if (!response.ok) {
     if (response.status === 401) {
       disconnect();
-      message("Your session has ended. Launch Container Control again to open a new sign-in link.", true);
+      message("Your session has ended. Launch Local Container Management again to open a new sign-in link.", true);
     }
     const details = value.errors ? ` ${JSON.stringify(value.errors)}` : "";
     throw new Error(`${value.title ?? "Request failed"}${details}`);
@@ -123,7 +134,7 @@ function appLink(value) {
 function options(select, target, keep = false) {
   const previous = select.value;
   select.replaceChildren();
-  if (keep) select.append(new Option("Keep existing profiles", ""));
+  if (keep) select.append(new Option("Keep existing images", ""));
   for (const profile of profiles) {
     if (selectedPlatforms(target).every((platform) => profile.platforms.includes(platform))) {
       select.append(new Option(profile.id, profile.id));
@@ -133,8 +144,74 @@ function options(select, target, keep = false) {
 }
 
 function configureCreate() {
-  options($("create-profile"), $("create-target").value);
-  $("create-port").disabled = $("create-target").value === "windows";
+  const target = $("create-target").value;
+  options($("create-profile"), target);
+  configureCreateImage();
+  $("create-submit").disabled = !$("create-profile").options.length;
+  $("create-availability").hidden = Boolean($("create-profile").options.length);
+}
+
+function configureCreateImage() {
+  const image = profiles.find((entry) => entry.id === $("create-profile").value);
+  $("create-notes").textContent = image?.kind === "imported"
+    ? "Imported images use their own startup defaults and pinned image IDs. No task-app credentials or automatic data volumes are added. Linux automatically receives an available localhost port when an application port is configured; Windows uses private NAT."
+    : "Linux uses the configured default localhost port. Windows uses a private NAT address. Configured task-app images use retained data volumes.";
+}
+
+function renderProfiles() {
+  const previous = $("image-selector").value;
+  $("image-selector").replaceChildren(...profiles.map((entry) => new Option(entry.id, entry.id)));
+  if (profiles.some((entry) => entry.id === previous)) $("image-selector").value = previous;
+  $("image-choice").hidden = profiles.length <= 1;
+  const selected = profiles.find((entry) => entry.id === $("image-selector").value);
+  if (!selected) {
+    $("profiles").replaceChildren(node("p", "No Container images are available.", "empty"));
+    return;
+  }
+  const card = node("article", undefined, "profile");
+  card.append(node("strong", selected.id), node("p", selected.description, "muted"));
+  for (const platform of selected.platforms) card.append(node("small", `${platform}: ${selected[platform].image}`));
+  $("profiles").replaceChildren(card);
+}
+
+function buildCard(build) {
+  const card = node("article", undefined, "operation");
+  const heading = node("div", undefined, "heading");
+  heading.append(node("h3", `Build / ${build.imageId} / ${build.target}`), badge(build.status));
+  card.append(heading, node("small", `${build.id} / ${new Date(build.createdAt).toLocaleString()}`));
+  for (const result of build.results) card.append(node("p",
+    `${result.platform}: ${result.stage} / ${result.status}${result.error ? ` / ${result.error.code}: ${result.error.message}` : ""}`));
+  return card;
+}
+
+function inventoryTable(entries, deploymentId) {
+  const wrapper = node("div", undefined, "table-wrap");
+  const table = node("table");
+  table.setAttribute("aria-label", deploymentId ? `Containers for ${deploymentId}` : "Other containers (read-only)");
+  const head = node("thead");
+  const columns = node("tr");
+  for (const title of ["Name / ID", "Platform", "Image", "State / health", "Ownership", "Application"]) columns.append(node("th", title));
+  head.append(columns);
+  const body = node("tbody");
+  for (const { platform, container, instance, state, detail } of entries) {
+    const row = node("tr");
+    const name = node("td");
+    name.append(node("strong", container?.name ?? (state === "missing" ? "Container not found" : "Inventory unavailable")),
+      node("small", container ? container.id.slice(0, 12) : detail));
+    const status = node("td");
+    status.append(badge(state), node("small", `Health: ${container?.health ?? (container ? "not configured" : "unknown")}`));
+    const link = node("td");
+    link.append(container?.url ? appLink(container.url) : node("span", "-"));
+    const image = container?.image ?? instance?.custom?.image ??
+      profiles.find((profile) => profile.id === instance?.profile)?.[platform]?.image ?? instance?.profile ?? "-";
+    row.append(name, node("td", platform), node("td", image), status,
+      node("td", deploymentId ? `Managed: ${deploymentId}` : container?.managed
+        ? `Managed: ${container.deploymentId ?? "-"} / deployment unavailable / read-only` : "Unmanaged / read-only"), link);
+    body.append(row);
+  }
+  table.append(head, body);
+  wrapper.append(table);
+  return wrapper;
 }
 
 function render() {
@@ -149,45 +226,52 @@ function render() {
   }));
   const target = $("filter").value;
   const selectedState = $("state-filter").value;
+  const groups = deployments.map((deployment) => ({
+    deployment,
+    entries: Object.entries(deployment.instances).map(([platform, instance]) => {
+      const runtime = runtimes.find((entry) => entry.platform === platform);
+      const container = runtime?.containers.find((entry) => entry.managed && entry.deploymentId === deployment.id);
+      return {
+        platform, instance, container,
+        state: container?.state ?? (runtime?.available ? "missing" : "unavailable"),
+        detail: runtime?.available ? "Use Restart to recreate this container." : "Runtime inventory is unavailable; current state is unknown."
+      };
+    })
+  }));
+  const assigned = new Set(groups.flatMap((group) => group.entries.map((entry) => entry.container)).filter(Boolean));
   const states = new Set(runtimes.flatMap((runtime) => runtime.containers.map((container) => container.state)));
+  for (const group of groups) for (const entry of group.entries) states.add(entry.state);
   if (selectedState) states.add(selectedState);
   $("state-filter").replaceChildren(new Option("All states", ""),
     ...[...states].sort().map((state) => new Option(state, state)));
   $("state-filter").value = selectedState;
   const visible = runtimes.filter((runtime) => target === "both" || runtime.platform === target);
-  const rows = visible.flatMap((runtime) => runtime.containers
-    .filter((container) => !selectedState || container.state === selectedState).map((container) => {
-    const row = node("tr");
-    const name = node("td");
-    name.append(node("strong", container.name), node("small", container.id.slice(0, 12)));
-    const state = node("td");
-    state.append(badge(container.state), node("small", `Health: ${container.health ?? "not configured"}`));
-    const link = node("td");
-    link.append(container.url ? appLink(container.url) : node("span", "-"));
-    row.append(name, node("td", container.platform), node("td", container.image), state,
-      node("td", container.managed ? `Managed: ${container.deploymentId ?? "-"}` : "Unmanaged / read-only"), link);
-    return row;
-  }));
-  if (!rows.length) {
-    const row = node("tr");
-    const cell = node("td", visible.some((runtime) => !runtime.available)
+  const matches = (entry) => (target === "both" || entry.platform === target) && (!selectedState || entry.state === selectedState);
+  const shownGroups = groups.map((group) => ({ ...group, entries: group.entries.filter(matches) })).filter((group) => group.entries.length);
+  const otherEntries = visible.flatMap((runtime) => runtime.containers
+    .filter((container) => !assigned.has(container))
+    .map((container) => ({ container, platform: container.platform, state: container.state }))).filter(matches);
+  $("containers").replaceChildren(...(otherEntries.length ? [inventoryTable(otherEntries)] : []));
+  $("other-containers").hidden = !otherEntries.length;
+  $("inventory-empty").hidden = Boolean(shownGroups.length || otherEntries.length);
+  $("inventory-empty").textContent = visible.some((runtime) => !runtime.available)
       ? "Inventory unavailable for one or more platforms. See runtime status above."
-      : "No containers found for this filter.", "empty");
-    cell.colSpan = 6;
-    row.append(cell);
-    rows.push(row);
-  }
-  $("containers").replaceChildren(...rows);
-  $("deployment-count").textContent = String(deployments.length);
+      : "No containers found for this filter.";
+  $("deployment-count").textContent = `${shownGroups.length} / ${deployments.length} deployments`;
   for (const key of logViews.keys()) {
     if (!deployments.some((deployment) => Object.keys(deployment.instances).some((platform) => `${deployment.id}/${platform}` === key))) logViews.delete(key);
   }
-  const signature = JSON.stringify([deployments, operations.map((operation) => [operation.deploymentId, operation.status]), submitting]);
+  const signature = JSON.stringify([shownGroups, operations.map((operation) => [operation.deploymentId, operation.status]), submitting]);
   if (signature !== deploymentSignature) {
-    $("deployments").replaceChildren(...(deployments.length ? deployments.map(deploymentCard) : [node("p", "No managed deployments yet. Create one using a profile or custom images.", "empty")]));
+    $("deployments").replaceChildren(...shownGroups.map((group) => deploymentCard(group.deployment, group.entries)));
     deploymentSignature = signature;
   }
-  $("operations").replaceChildren(...(operations.length ? [...operations].reverse().map((operation) => {
+  $("builds").replaceChildren(...[...builds].reverse().slice(0, 5).map(buildCard));
+  const history = [...operations.map((operation) => ({ operation, createdAt: operation.createdAt })),
+    ...builds.map((build) => ({ build, createdAt: build.createdAt }))].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  $("operations").replaceChildren(...(history.length ? history.map((entry) => {
+    if (entry.build) return buildCard(entry.build);
+    const operation = entry.operation;
     const card = node("article", undefined, "operation");
     const title = node("div", undefined, "heading");
     title.append(node("h3", `${operation.action} / ${operation.deploymentId} / ${operation.target}`), badge(operation.status));
@@ -203,20 +287,21 @@ function render() {
   }) : [node("p", "No operations recorded.", "empty")]));
 }
 
-function deploymentCard(deployment) {
+function deploymentCard(deployment, entries) {
   const card = node("article", undefined, "deployment");
   const busy = submitting || operations.some((operation) => operation.deploymentId === deployment.id && pending(operation));
   const heading = node("div", undefined, "heading");
   heading.append(node("h3", deployment.id), badge(busy ? "operation pending" : "ready for action"));
   card.append(heading);
-  for (const [platform, instance] of Object.entries(deployment.instances)) {
+  for (const { platform, instance } of entries) {
     card.append(node("p", `${platform}: ${instance.custom?.image ?? instance.profile}${instance.custom?.resolvedImage ? ` / pinned ${instance.custom.resolvedImage.slice(0, 19)}` : ""}${instance.hostPort ? ` / localhost:${instance.hostPort}` : platform === "windows" ? " / private NAT" : ""}`, "muted"));
   }
+  card.append(inventoryTable(entries, deployment.id));
   const toolbar = node("div", undefined, "toolbar");
   const label = node("label", "Action target", "inline");
   const target = node("select");
   target.setAttribute("aria-label", `Action target for ${deployment.id}`);
-  const deployed = Object.keys(deployment.instances);
+  const deployed = entries.map((entry) => entry.platform);
   if (deployed.length === 2) target.append(new Option("Both platforms", "both"));
   for (const platform of deployed) target.append(new Option(platform, platform));
   if ([...target.options].some((option) => option.value === selections.get(deployment.id))) target.value = selections.get(deployment.id);
@@ -253,13 +338,21 @@ async function refresh() {
   clearTimeout(timer);
   const current = session;
   const task = (async () => {
-    const [nextDeployments, nextOperations, inventory] = await Promise.all([
-      api("/v1/deployments"), api("/v1/operations"), api("/v1/containers?target=both")
+    const [nextDeployments, nextOperations, inventory, nextProfiles, nextBuilds] = await Promise.all([
+      api("/v1/deployments"), api("/v1/operations"), api("/v1/containers?target=both"), api("/v1/profiles"), api("/v1/builds")
     ]);
     if (current !== session) return;
     deployments = nextDeployments;
     operations = nextOperations;
     runtimes = inventory.runtimes;
+    builds = nextBuilds;
+    const signature = JSON.stringify(nextProfiles);
+    if (signature !== profileSignature) {
+      profiles = nextProfiles;
+      profileSignature = signature;
+      renderProfiles();
+      configureCreate();
+    }
     render();
     $("updated").textContent = `Last refreshed ${new Date().toLocaleTimeString()}. Inventory is live; deployment specifications are desired state.`;
   })();
@@ -370,16 +463,6 @@ async function connect(launchToken) {
     } else {
       await api("/v1/session");
     }
-    const approved = await api("/v1/profiles");
-    if (current !== session) return;
-    profiles = approved;
-    configureCreate();
-    $("profiles").replaceChildren(...profiles.map((profile) => {
-      const card = node("article", undefined, "profile");
-      card.append(node("strong", profile.id), node("p", profile.description, "muted"));
-      for (const platform of profile.platforms) card.append(node("small", `${platform}: ${profile[platform].image}`));
-      return card;
-    }));
     connected = true;
     lastActivity = Date.now();
     idleTimer = setTimeout(pauseIfIdle, 15 * 60 * 1000);
@@ -390,6 +473,7 @@ async function connect(launchToken) {
     $("disconnect").hidden = false;
     $("restart-backend").hidden = false;
     $("stop-backend").hidden = false;
+    $("show-history").hidden = false;
     $("create-fields").disabled = false;
     $("connection").textContent = "Connected / localhost";
     message("Connected. Runtime access failures appear in the overview.");
@@ -449,7 +533,7 @@ $("stop-backend").addEventListener("click", async () => {
   try {
     await api("/v1/backend/stop", "POST");
     disconnect();
-    message("Backend stopped. Launch Container Control to reconnect.");
+    message("Backend stopped. Launch Local Container Management to reconnect.");
   } catch (error) {
     if (error.name !== "AbortError") message(`Backend stop failed: ${error.message}`, true);
   }
@@ -458,7 +542,7 @@ $("disconnect").addEventListener("click", async () => {
   try {
     await api("/v1/session", "DELETE");
     disconnect();
-    message("Signed out. Launch Container Control again for a new sign-in link.");
+    message("Signed out. Launch Local Container Management again for a new sign-in link.");
   } catch (error) {
     if (error.name !== "AbortError") message(`Sign-out failed: ${error.message}`, true);
   }
@@ -466,68 +550,94 @@ $("disconnect").addEventListener("click", async () => {
 $("filter").addEventListener("change", render);
 $("state-filter").addEventListener("change", render);
 $("create-target").addEventListener("change", configureCreate);
-function configureCustom() {
-  const platforms = selectedPlatforms($("custom-target").value);
-  for (const platform of ["linux", "windows"]) {
-    $(`custom-${platform}`).hidden = !platforms.includes(platform);
-    $(`custom-${platform}`).disabled = !platforms.includes(platform);
-  }
-}
-$("custom-target").addEventListener("change", configureCustom);
-for (const platform of ["linux", "windows"]) {
-  $(`load-${platform}-images`).addEventListener("click", async () => {
-    const current = session;
-    const button = $(`load-${platform}-images`);
-    button.disabled = true;
-    try {
-      const result = await api(`/v1/images?platform=${platform}`);
-      if (current !== session) return;
-      $(`${platform}-images`).replaceChildren(...result.images.map((image) => new Option(image, image)));
-      message(`Loaded ${result.images.length} local ${platform} images. Select a suggestion in the image field or type a registry reference.`);
-    } catch (error) {
-      if (current === session && error.name !== "AbortError") message(`Could not list ${platform} images: ${error.message}`, true);
-    } finally {
-      button.disabled = false;
-    }
-  });
-}
-$("custom-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
+$("create-profile").addEventListener("change", configureCreateImage);
+$("image-selector").addEventListener("change", renderProfiles);
+$("show-history").addEventListener("click", () => $("operation-history").showModal());
+$("close-history").addEventListener("click", () => $("operation-history").close());
+$("clear-history").addEventListener("click", async () => {
+  if (!confirm("Clear completed operation and build history? Queued/running work, deployments and images will be retained.")) return;
   const current = session;
-  const button = $("custom-submit");
-  button.disabled = true;
+  $("clear-history").disabled = true;
   try {
-    const target = $("custom-target").value;
-    const custom = {};
-    for (const platform of selectedPlatforms(target)) {
-      const environment = {};
-      for (const line of $(`${platform}-environment`).value.split(/\r?\n/).filter((line) => line.trim())) {
-        const index = line.indexOf("=");
-        const key = line.slice(0, index).trim();
-        if (index < 1 || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || Object.hasOwn(environment, key)) {
-          throw new Error("Environment entries must be unique KEY=value pairs.");
-        }
-        Object.defineProperty(environment, key, { value: line.slice(index + 1), enumerable: true });
-      }
-      const port = $(`${platform}-container-port`).value;
-      custom[platform] = {
-        image: $(`${platform}-image`).value.trim(), pull: $(`${platform}-pull`).value === "pull",
-        environment, ...(port ? { containerPort: Number(port) } : {})
-      };
-    }
-    const hostPort = $("custom-host-port").value;
-    if (target !== "windows" && Boolean(hostPort) !== Boolean(custom.linux.containerPort)) {
-      throw new Error("Specify both the Linux container port and localhost port, or leave both empty.");
-    }
-    const operation = await mutate("/v1/deployments", "POST", {
-      id: $("custom-id").value, target, custom,
-      ...(target !== "windows" && hostPort ? { linuxHostPort: Number(hostPort) } : {})
-    });
-    if (operation && current === session) $("custom-id").value = "";
+    const result = await api("/v1/operations", "DELETE");
+    if (current !== session) return;
+    if (refreshTask) await refreshTask;
+    await refresh();
+    message(`Cleared ${result.cleared} completed history records; retained ${result.retained} active records.`);
   } catch (error) {
-    if (current === session && error.name !== "AbortError") message(error.message, true);
+    if (current === session && error.name !== "AbortError") message(`Could not clear history: ${error.message}`, true);
+  } finally { $("clear-history").disabled = false; }
+});
+
+function configureBuild() {
+  for (const platform of ["linux", "windows"]) {
+    const active = selectedPlatforms($("build-target").value).includes(platform);
+    $(`build-${platform}`).hidden = !active;
+    $(`build-${platform}`).disabled = !active;
+  }
+  $("submit-build").disabled = buildSubmitting || !inspectedDirectory || inspectedDirectory !== $("build-directory").value;
+}
+$("open-build").addEventListener("click", () => { configureBuild(); $("project-builder").showModal(); });
+$("close-build").addEventListener("click", () => $("project-builder").close());
+$("build-target").addEventListener("change", configureBuild);
+$("build-directory").addEventListener("input", () => {
+  inspectedDirectory = undefined;
+  $("project-inspection").textContent = "Folder changed. Inspect the project again before building.";
+  configureBuild();
+});
+$("inspect-project").addEventListener("click", async () => {
+  const current = session;
+  const directory = $("build-directory").value;
+  inspectedDirectory = undefined;
+  configureBuild();
+  $("inspect-project").disabled = true;
+  $("project-inspection").textContent = "Inspecting project...";
+  $("build-error").textContent = "";
+  try {
+    const result = await api("/v1/projects/inspect", "POST", { projectDirectory: directory });
+    if (current !== session || $("build-directory").value !== directory) return;
+    inspectedDirectory = result.directory;
+    $("build-directory").value = result.directory;
+    for (const platform of ["linux", "windows"]) $(`${platform}-dockerfile`).value = result.dockerfiles[platform] ?? "";
+    $("project-inspection").textContent = `Detected: ${result.languages.join(", ")}. Dockerfiles: Linux ${result.dockerfiles.linux ?? "missing"}; Windows ${result.dockerfiles.windows ?? "missing"}. Prepare any missing Dockerfiles with your IDE agent before building.`;
+  } catch (error) {
+    if (current === session && error.name !== "AbortError") $("build-error").textContent = `Inspection failed: ${error.message}`;
+  } finally { $("inspect-project").disabled = false; configureBuild(); }
+});
+$("build-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (buildSubmitting) return;
+  if (!inspectedDirectory || inspectedDirectory !== $("build-directory").value) {
+    $("build-error").textContent = "Inspect the current project folder before building.";
+    return;
+  }
+  if (!confirm("Build this trusted project? Dockerfile instructions will execute on the selected builders and the project context will be sent to them. Review .dockerignore to exclude secrets. Imported images will not start automatically.")) return;
+  const current = session;
+  buildSubmitting = true;
+  $("submit-build").disabled = true;
+  try {
+    const target = $("build-target").value;
+    const settings = {};
+    for (const platform of selectedPlatforms(target)) {
+      const port = $(`${platform}-build-port`).value;
+      settings[platform] = { builder: $(`${platform}-builder`).value.trim(), dockerfile: $(`${platform}-dockerfile`).value.trim(),
+        ...(port ? { containerPort: Number(port) } : {}) };
+    }
+    const result = await api("/v1/builds", "POST", {
+      id: $("build-name").value, projectDirectory: inspectedDirectory, target, ...settings
+    });
+    if (current !== session) return;
+    $("project-builder").close();
+    if (refreshTask) await refreshTask;
+    await refresh();
+    message(`Build ${result.id} accepted. Follow build/import stages in Container images or Operation history. Successful imports appear in both image selectors.`);
+  } catch (error) {
+    if (current === session && error.name !== "AbortError") {
+      $("build-error").textContent = error.message;
+      message(`Build request or refresh failed: ${error.message}. Check history before retrying.`, true);
+    }
   } finally {
-    button.disabled = false;
+    if (current === session) { buildSubmitting = false; configureBuild(); }
   }
 });
 $("refresh").addEventListener("click", () => {
@@ -538,20 +648,22 @@ $("refresh").addEventListener("click", () => {
 $("create-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const current = session;
-  const button = $("create-form").querySelector("button");
+  const button = $("create-submit");
   button.disabled = true;
   try {
     const target = $("create-target").value;
-    const port = $("create-port").value;
+    const profile = $("create-profile").value;
+    if (![...$("create-profile").options].some((option) => option.value === profile)) {
+      throw new Error("Select available Container images for this target.");
+    }
     const operation = await mutate("/v1/deployments", "POST", {
-      id: $("deployment-id").value, profile: $("create-profile").value, target,
-      ...(target !== "windows" && port ? { linuxHostPort: Number(port) } : {})
+      id: $("deployment-id").value, target, profile
     });
     if (operation && current === session) $("deployment-id").value = "";
   } catch (error) {
     if (error.name !== "AbortError") message(error.message, true);
   } finally {
-    button.disabled = false;
+    button.disabled = !$("create-profile").options.length;
   }
 });
 $("edit-target").addEventListener("change", () => {
@@ -565,7 +677,7 @@ $("edit-form").addEventListener("submit", async (event) => {
   const profile = $("edit-profile").value;
   const port = target !== "windows" ? $("edit-port").value : "";
   if (!profile && !port) {
-    $("edit-error").textContent = "Choose a profile or enter a Linux host port.";
+    $("edit-error").textContent = "Select Container images or enter a Linux host port.";
     return;
   }
   $("save-edit").disabled = true;

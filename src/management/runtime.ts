@@ -6,7 +6,7 @@ import { ManagementError } from "./models.ts";
 import type { Configuration, Instance, Platform, RuntimeProfile } from "./models.ts";
 
 export interface Command {
-  executable: "wslc" | "nerdctl";
+  executable: "wslc" | "nerdctl" | "docker";
   args: string[];
   env?: NodeJS.ProcessEnv;
 }
@@ -107,7 +107,7 @@ export class CliRuntime implements Runtime {
 
   profile(platform: Platform, instance: Instance): RuntimeProfile {
     const profile = instance.profile ? this.config.profiles[instance.profile]?.[platform] : undefined;
-    if (!profile) throw new ManagementError(400, "unsupported_profile", `Profile '${instance.profile}' does not support ${platform}.`);
+    if (!profile) throw new ManagementError(400, "unsupported_profile", `Container images entry '${instance.profile}' is unavailable for ${platform}.`);
     return profile;
   }
 
@@ -119,6 +119,10 @@ export class CliRuntime implements Runtime {
       : text.split(/\r?\n/).map((line) => this.parse(line, schema));
     return [...new Set(rows.filter((item) => item.Repository !== "<none>" && item.Tag !== "<none>")
       .map((item) => `${item.Repository}:${item.Tag}`))].sort();
+  }
+
+  async load(platform: Platform, archive: string): Promise<void> {
+    await this.command(platform, ["load", "--input", archive]);
   }
 
   async validate(platform: Platform, instance: Instance): Promise<string | void> {

@@ -6,7 +6,7 @@ import { state } from "./models.ts";
 import type { State } from "./models.ts";
 
 export class ManagementStore {
-  private value: State = { version: 1, managerId: randomUUID(), deployments: [], operations: [] };
+  private value: State = { version: 1, managerId: randomUUID(), deployments: [], operations: [], catalog: {}, builds: [] };
   private queue: Promise<void> = Promise.resolve();
   private release: (() => Promise<void>) | undefined;
   private closed = false;
@@ -29,6 +29,18 @@ export class ManagementStore {
         if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
       }
       await this.change((next) => {
+        for (const build of next.builds) {
+          if (!["queued", "running"].includes(build.status)) continue;
+          build.status = "interrupted";
+          build.finishedAt = new Date().toISOString();
+          for (const result of build.results) {
+            if (result.status !== "pending") continue;
+            result.status = "interrupted";
+            result.stage = "failed";
+            result.error = { code: "service_restarted", message: "Build interrupted. Inspect Container images before retrying with a new image name." };
+          }
+          console.warn(`Project build ${build.id} was interrupted.`);
+        }
         for (const operation of next.operations) {
           if (operation.status !== "queued" && operation.status !== "running") continue;
           operation.status = "interrupted";
@@ -53,11 +65,11 @@ export class ManagementStore {
     return structuredClone(this.value);
   }
 
-  change<T>(update: (next: State) => T): Promise<T> {
+  change<T>(update: (next: State) => T | Promise<T>): Promise<T> {
     if (!this.release || this.closed) return Promise.reject(new Error("Management store is not open."));
     const operation = this.queue.then(async () => {
       const next = structuredClone(this.value);
-      const result = update(next);
+      const result = await update(next);
       state.parse(next);
       await writeFile(`${this.path}.tmp`, JSON.stringify(next, null, 2), { encoding: "utf8", flush: true });
       await rename(`${this.path}.tmp`, this.path);

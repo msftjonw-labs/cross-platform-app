@@ -21,44 +21,26 @@ const customImage = z.strictObject({
   environment: z.record(variable, z.string().max(4096).refine((value) => !value.includes("\0")))
     .refine((value) => Object.keys(value).length <= 32, "At most 32 environment variables are allowed.").default({})
 });
-const customImages = z.strictObject({
-  linux: customImage.optional(),
-  windows: customImage.optional()
-});
 export const configuration = z.strictObject({
   namespace: identifier.default("cross-platform-api"),
   wslcSession: identifier.optional(),
   commandTimeoutMs: z.number().int().min(1000).max(600_000).default(120_000),
   healthTimeoutMs: z.number().int().min(1000).max(120_000).default(30_000),
+  buildTimeoutMs: z.number().int().min(1000).max(7_200_000).default(1_800_000),
   profiles: z.record(identifier, z.strictObject({
     description: z.string().max(500).default(""),
     linux: runtimeProfile.extend({ hostPort: port.default(18080) }).optional(),
     windows: runtimeProfile.optional()
   }).refine((value) => value.linux || value.windows, "A profile must support at least one platform."))
-}).refine((value) => Object.keys(value.profiles).length > 0, "At least one profile is required.");
+}).refine((value) => Object.keys(value.profiles).length > 0, "At least one configured Container images entry is required.");
 export type Configuration = z.infer<typeof configuration>;
 export type RuntimeProfile = z.infer<typeof runtimeProfile>;
 
 export const createDeployment = z.strictObject({
   id: identifier,
-  profile: identifier.optional(),
-  custom: customImages.optional(),
+  profile: identifier,
   target,
   linuxHostPort: port.optional()
-}).superRefine((value, context) => {
-  if ((value.profile === undefined) === (value.custom === undefined)) {
-    context.addIssue({ code: "custom", message: "Specify either a profile or custom images, not both." });
-  }
-  if (value.custom) {
-    for (const os of ["linux", "windows"] as const) {
-      if ((value.target === "both" || value.target === os) !== (value.custom[os] !== undefined)) {
-        context.addIssue({ code: "custom", message: `Provide a ${os} image only when that platform is selected.` });
-      }
-    }
-    if (value.custom.linux && ((value.linuxHostPort === undefined) !== (value.custom.linux.containerPort === undefined))) {
-      context.addIssue({ code: "custom", message: "Linux port publishing requires both a host port and a container port." });
-    }
-  }
 });
 export const updateDeployment = z.strictObject({
   target,
@@ -73,6 +55,7 @@ export type Action = "create" | "update" | "delete" | "start" | "stop" | "restar
 
 export const instance = z.strictObject({
   profile: identifier.optional(),
+  catalogId: identifier.optional(),
   custom: customImage.extend({ resolvedImage: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional() }).optional(),
   hostPort: port.optional()
 }).refine((value) => (value.profile === undefined) !== (value.custom === undefined),
@@ -102,11 +85,48 @@ export const operation = z.strictObject({
   results: z.array(operationResult)
 });
 export type Operation = z.infer<typeof operation>;
+const importedSettings = customImage.extend({ resolvedImage: z.string().regex(/^sha256:[a-f0-9]{64}$/) });
+export const importedImage = z.strictObject({
+  description: z.string().max(500),
+  linux: importedSettings.optional(),
+  windows: importedSettings.optional()
+}).refine((value) => value.linux || value.windows, "An imported image must support a platform.");
+export type ImportedImage = z.infer<typeof importedImage>;
+const buildSettings = z.strictObject({
+  builder: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  dockerfile: z.string().trim().min(1).max(1024),
+  containerPort: z.number().int().min(1).max(65535).optional()
+});
+export const inspectProject = z.strictObject({ projectDirectory: z.string().trim().min(1).max(4096) });
+export const buildProject = inspectProject.extend({
+  id: identifier, target,
+  linux: buildSettings.optional(), windows: buildSettings.optional()
+}).superRefine((value, context) => {
+  for (const os of ["linux", "windows"] as const) {
+    if ((value.target === "both" || value.target === os) !== (value[os] !== undefined)) {
+      context.addIssue({ code: "custom", message: `Provide ${os} build settings only when selected.` });
+    }
+  }
+});
+export type BuildProject = z.infer<typeof buildProject>;
+export const projectBuild = z.strictObject({
+  id: z.uuid(), imageId: identifier, projectDirectory: z.string(), target,
+  status: operation.shape.status, createdAt: z.iso.datetime(), finishedAt: z.iso.datetime().optional(),
+  results: z.array(z.strictObject({
+    platform, status: operationResult.shape.status,
+    stage: z.enum(["queued", "building", "loading", "validating", "ready", "failed"]),
+    error: operationResult.shape.error
+  })),
+  input: buildProject
+});
+export type ProjectBuild = z.infer<typeof projectBuild>;
 export const state = z.strictObject({
   version: z.literal(1),
   managerId: z.uuid(),
   deployments: z.array(deployment),
-  operations: z.array(operation)
+  operations: z.array(operation),
+  catalog: z.record(identifier, importedImage).default({}),
+  builds: z.array(projectBuild).default([])
 });
 export type State = z.infer<typeof state>;
 

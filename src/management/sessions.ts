@@ -25,7 +25,7 @@ export class DashboardSessions {
 
   exchange(token: string): string {
     if (!this.launch || this.clock() >= this.launch.expires || !timingSafeEqual(this.launch.hash, digest(token))) {
-      throw new ManagementError(401, "invalid_launch_token", "Sign-in link is invalid, expired, or already used. Launch Container Control again for a new link.");
+      throw new ManagementError(401, "invalid_launch_token", "Sign-in link is invalid, expired, or already used. Launch Local Container Management again for a new link.");
     }
     this.launch = undefined;
     for (const [hash, expires] of this.sessions) {

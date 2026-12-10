@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { Agent, request as httpRequest } from "node:http";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { duplexPair } from "node:stream";
@@ -16,6 +17,7 @@ import { ManagementService } from "../src/management/service.ts";
 import { ManagementStore } from "../src/management/store.ts";
 import { DashboardSessions } from "../src/management/sessions.ts";
 import { ManagementEvents } from "../src/management/events.ts";
+import type { ProjectBuilder } from "../src/management/projects.ts";
 
 const apiKey = "management-test-secret-with-at-least-32-characters";
 const config = configuration.parse({
@@ -78,11 +80,12 @@ class FakeRuntime implements Runtime {
     const container = this.containers.get(containerName(managerId, id, platform));
     if (container) container.running = false;
   }
-  async ready(platform: Platform, managerId: string, id: string, instance: Instance): Promise<string> {
+  async ready(platform: Platform, managerId: string, id: string, instance: Instance): Promise<string | undefined> {
     return this.address(platform, managerId, id, instance);
   }
-  async address(platform: Platform, _managerId: string, _id: string, instance: Instance): Promise<string> {
+  async address(platform: Platform, _managerId: string, _id: string, instance: Instance): Promise<string | undefined> {
     this.addressFailure?.();
+    if (platform === "linux" && !instance.hostPort) return undefined;
     return platform === "linux" ? `http://127.0.0.1:${instance.hostPort}` : "http://172.20.1.2:8080";
   }
   async logs(): Promise<string> {
@@ -94,13 +97,13 @@ class FakeRuntime implements Runtime {
 async function fixture(
   t: TestContext, settings: Configuration = config,
   lifecycle?: (action: "restart" | "stop") => () => void,
-  openBrowser?: () => Promise<void>
+  openBrowser?: () => Promise<void>, builder?: ProjectBuilder
 ) {
   const directory = await mkdtemp(join(tmpdir(), "management-api-"));
   const store = new ManagementStore(directory);
   await store.initialize();
   const runtime = new FakeRuntime();
-  const service = new ManagementService(settings, store, runtime);
+  const service = new ManagementService(settings, store, runtime, undefined, undefined, builder);
   let now = Date.now();
   const sessions = new DashboardSessions("ContainerControlTest", () => now);
   const server = createManagementApi(service, apiKey, sessions, lifecycle, openBrowser);
@@ -157,8 +160,18 @@ async function fixture(
     }
     throw new Error("Operation failed to finish.");
   }
+  async function completeBuild(response: Response) {
+    assert.equal(response.status, 202, await response.clone().text());
+    const queued = await response.json();
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const build = (await (await request("/v1/builds")).json()).find((entry: { id: string }) => entry.id === queued.id);
+      if (build && !["queued", "running"].includes(build.status)) return build;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    throw new Error("Project build did not finish.");
+  }
   return {
-    store, service, runtime, request, base, directory, complete, fetch: localFetch, agent, sessions,
+    store, service, runtime, request, base, directory, complete, completeBuild, fetch: localFetch, agent, sessions,
     advanceTime: (milliseconds: number) => { now += milliseconds; }
   };
 }
@@ -187,6 +200,108 @@ test("management API rejects unauthorized, duplicate-key, cross-origin and DNS-r
     request.end();
   });
   assert.equal(duplicate, 401);
+});
+
+test("clearing history persists deletion of completed records but retains active work and deployments", async (t) => {
+  const { request, complete, runtime, directory, store } = await fixture(t);
+  await complete(await request("/v1/deployments", "POST", { id: "past", profile: "demo", target: "windows" }));
+  await store.change((state) => {
+    state.builds.push({
+      id: "12345678-1234-4234-8234-123456789012", imageId: "active-build", projectDirectory: directory,
+      target: "linux", status: "queued", createdAt: new Date().toISOString(),
+      input: { id: "active-build", projectDirectory: directory, target: "linux", linux: { builder: "configured", dockerfile: "Dockerfile" } },
+      results: [{ platform: "linux", status: "pending", stage: "queued" }]
+    });
+  });
+  let release = () => {};
+  runtime.gate = new Promise<void>((resolve) => { release = resolve; });
+  try {
+    assert.equal((await request("/v1/deployments", "POST", { id: "active", profile: "demo", target: "linux" })).status, 202);
+    const cleared = await (await request("/v1/operations", "DELETE")).json();
+    assert.deepEqual(cleared, { cleared: 1, retained: 2 });
+    assert.equal((await (await request("/v1/deployments")).json()).length, 2);
+    const saved = JSON.parse(await readFile(join(directory, "management.json"), "utf8"));
+    assert.equal(saved.operations.length, 1);
+    assert.equal(saved.operations[0].deploymentId, "active");
+    assert.equal(saved.builds[0].status, "queued");
+  } finally { release(); }
+});
+
+test("project builds persist partial imports, expose catalog images and deploy them without task-app assumptions", async (t) => {
+  let failWindows = true;
+  const builder: ProjectBuilder = { async build(input, platform, progress) {
+    await progress("building");
+    if (platform === "windows" && failWindows) throw new ManagementError(503, "builder_unavailable", "Windows builder unavailable.");
+    await progress("loading");
+    await progress("validating");
+    return { image: `local/${input.id}:${platform}`, pull: false, environment: {},
+      resolvedImage: `sha256:${"a".repeat(64)}`, ...(platform === "linux" ? { containerPort: 80 } : {}) };
+  } };
+  const { request, completeBuild, complete, directory, store } = await fixture(t, config, undefined, undefined, builder);
+  const settings = { builder: "configured", dockerfile: "Dockerfile" };
+  const first = await completeBuild(await request("/v1/builds", "POST", {
+    id: "project", projectDirectory: directory, target: "both", linux: settings, windows: settings
+  }));
+  assert.equal(first.status, "partial");
+  assert.equal(first.results[1].error.code, "builder_unavailable");
+  let image = (await (await request("/v1/profiles")).json()).find((entry: { id: string }) => entry.id === "project");
+  assert.deepEqual(image.platforms, ["linux"]);
+  assert.equal(image.kind, "imported");
+  await complete(await request("/v1/deployments", "POST", { id: "project-deploy", profile: "project", target: "linux", linuxHostPort: 18100 }));
+  const instance = (await store.read()).deployments[0]!.instances.linux!;
+  assert.equal(instance.catalogId, "project");
+  assert.equal(instance.profile, undefined);
+  assert.equal(instance.custom?.resolvedImage, `sha256:${"a".repeat(64)}`);
+  assert.deepEqual(instance.custom?.environment, {});
+  failWindows = false;
+  assert.equal((await completeBuild(await request("/v1/builds", "POST", {
+    id: "project", projectDirectory: directory, target: "windows", windows: settings
+  }))).status, "succeeded");
+  image = (await (await request("/v1/profiles")).json()).find((entry: { id: string }) => entry.id === "project");
+  assert.deepEqual(image.platforms, ["linux", "windows"]);
+  assert.equal((await request("/v1/builds", "POST", {
+    id: "project", projectDirectory: directory, target: "linux", linux: settings
+  })).status, 409);
+  await request("/v1/operations", "DELETE");
+  assert.equal((await (await request("/v1/builds")).json()).length, 0);
+  assert.ok((await store.read()).catalog.project?.linux);
+  assert.equal((await request("/v1/projects/inspect", "POST", { projectDirectory: "." })).status, 400);
+});
+
+test("imported Linux apps receive distinct available persisted ports while workers and Windows stay unpublished", async (t) => {
+  const { request, complete, store, directory } = await fixture(t);
+  const occupied = createServer();
+  occupied.listen(0, "127.0.0.1");
+  await once(occupied, "listening");
+  t.after(() => new Promise<void>((resolve, reject) => occupied.close((error) => error ? reject(error) : resolve())));
+  const address = occupied.address();
+  assert.ok(address && typeof address !== "string");
+  const image = { image: "imported:local", pull: false, environment: {}, resolvedImage: `sha256:${"a".repeat(64)}` };
+  await store.change((state) => {
+    state.catalog.web = { description: "Web app", linux: { ...image, containerPort: 80 }, windows: { ...image, containerPort: 80 } };
+    state.catalog.worker = { description: "Worker", linux: image };
+  });
+  const responses = await Promise.all(["first", "second"].map((id) =>
+    request("/v1/deployments", "POST", { id, profile: "web", target: "both" })));
+  const operations = await Promise.all(responses.map(complete));
+  const saved = JSON.parse(await readFile(join(directory, "management.json"), "utf8"));
+  const ports: number[] = [];
+  for (const [index, id] of ["first", "second"].entries()) {
+    const deployment = (await store.read()).deployments.find((entry) => entry.id === id)!;
+    const port = deployment.instances.linux?.hostPort;
+    assert.ok(typeof port === "number" && port >= 1024 && port <= 65535);
+    assert.notEqual(port, address.port);
+    ports.push(port);
+    assert.equal(saved.deployments.find((entry: { id: string }) => entry.id === id).instances.linux.hostPort, port);
+    assert.equal(operations[index].results[0].url, `http://127.0.0.1:${port}`);
+    assert.equal(deployment.instances.windows?.hostPort, undefined);
+  }
+  assert.notEqual(ports[0], ports[1]);
+  await complete(await request("/v1/deployments/first/restart", "POST", { target: "linux" }));
+  assert.equal((await store.read()).deployments.find((entry) => entry.id === "first")?.instances.linux?.hostPort, ports[0]);
+  const worker = await complete(await request("/v1/deployments", "POST", { id: "worker", profile: "worker", target: "linux" }));
+  assert.equal(worker.results[0].url, undefined);
+  assert.equal((await store.read()).deployments.find((entry) => entry.id === "worker")?.instances.linux?.hostPort, undefined);
 });
 
 test("backend controls require authentication and same-origin intent and run only after accepting the response", async (t) => {
@@ -270,30 +385,46 @@ test("inventory remains available when a container stops or disappears during ad
   assert.deepEqual(removed.runtimes[0].containers, []);
 });
 
-test("custom deployments list images, persist per-platform configuration and immutable image IDs, and reuse lifecycle operations", async (t) => {
+test("existing custom deployments retain image configuration, pinned IDs, and lifecycle controls", async (t) => {
   const { request, complete, store } = await fixture(t);
   assert.deepEqual(await (await request("/v1/images?platform=linux")).json(), { images: ["demo-linux:local"] });
   assert.equal((await request("/v1/images?platform=other")).status, 400);
-  const created = await complete(await request("/v1/deployments", "POST", {
-    id: "custom-demo", target: "both", linuxHostPort: 18100,
-    custom: {
-      linux: { image: "nginx:stable", pull: true, containerPort: 80, environment: { MODE: "demo" } },
-      windows: { image: "registry.example.com/app:windows" }
-    }
-  }));
-  assert.equal(created.status, "succeeded");
+  await store.change((state) => {
+    const now = new Date().toISOString();
+    state.deployments.push({
+      id: "custom-demo", createdAt: now, updatedAt: now,
+      instances: {
+        linux: { hostPort: 18100, custom: {
+          image: "nginx:stable", pull: true, containerPort: 80, environment: { MODE: "demo" },
+          resolvedImage: `sha256:${"a".repeat(64)}`
+        } },
+        windows: { custom: {
+          image: "registry.example.com/app:windows", pull: false, environment: {},
+          resolvedImage: `sha256:${"a".repeat(64)}`
+        } }
+      }
+    });
+  });
   const saved = (await store.read()).deployments.find((entry) => entry.id === "custom-demo")!;
   assert.equal(saved.instances.linux?.profile, undefined);
   assert.equal(saved.instances.linux?.custom?.image, "nginx:stable");
   assert.equal(saved.instances.windows?.custom?.resolvedImage, `sha256:${"a".repeat(64)}`);
   assert.equal((await complete(await request("/v1/deployments/custom-demo/restart", "POST", { target: "both" }))).status, "succeeded");
+  assert.equal((await complete(await request("/v1/deployments/custom-demo/stop", "POST", { target: "both" }))).status, "succeeded");
+  assert.equal((await complete(await request("/v1/deployments/custom-demo/start", "POST", { target: "both" }))).status, "succeeded");
+  assert.equal((await request("/v1/deployments/custom-demo/logs?platform=linux")).status, 200);
   assert.equal((await complete(await request("/v1/deployments/custom-demo", "PATCH", { target: "linux", linuxHostPort: 18101 }))).status, "succeeded");
   assert.equal((await store.read()).deployments[0]?.instances.linux?.custom?.image, "nginx:stable");
+  assert.equal((await complete(await request("/v1/deployments/custom-demo?target=both", "DELETE"))).status, "succeeded");
 });
 
-test("custom image requests reject mixed profiles, unselected OS settings, unsafe references, and incomplete port mappings", async (t) => {
-  const { request, runtime } = await fixture(t);
+test("new deployments reject unlisted entries and custom-image payloads without changing state or runtimes", async (t) => {
+  const { request, runtime, store } = await fixture(t);
   for (const input of [
+    { profile: "not-listed" },
+    { profile: "linux", target: "windows" },
+    { custom: { linux: { image: "nginx:stable", pull: false, environment: {} } } },
+    { custom: { linux: { image: "demo-linux:local" } } },
     { profile: "demo", custom: { linux: { image: "app:v1" } } },
     { custom: { windows: { image: "app:windows" } } },
     { custom: { linux: { image: "--privileged" } } },
@@ -304,6 +435,8 @@ test("custom image requests reject mixed profiles, unselected OS settings, unsaf
     assert.equal((await request("/v1/deployments", "POST", { id: "invalid", target: "linux", ...input })).status, 400);
   }
   assert.deepEqual(runtime.calls, []);
+  assert.deepEqual((await store.read()).deployments, []);
+  assert.deepEqual((await store.read()).operations, []);
 });
 
 test("inventory continues reporting unexpected address-discovery failures", async (t) => {
@@ -320,7 +453,7 @@ test("inventory continues reporting unexpected address-discovery failures", asyn
 test("dashboard assets are public, protected by CSP, and do not expose management data or source files", async (t) => {
   const { base, fetch } = await fixture(t);
   for (const [path, contentType, content] of [
-    ["/", "text/html", "Container Control"],
+    ["/", "text/html", "Local Container Management"],
     ["/dashboard.js", "text/javascript", "/v1/session"],
     ["/dashboard.css", "text/css", ".runtime-grid"]
   ] as const) {
@@ -552,6 +685,16 @@ test("durable store excludes concurrent managers and marks unfinished work inter
         id: "12345678-1234-4234-8234-123456789012", deploymentId: "interrupted", action: "create", target: "linux",
         status: "running", createdAt: new Date().toISOString(), results: [{ platform: "linux", status: "pending" }]
       });
+      state.catalog.partial = { description: "Partial import", linux: {
+        image: "partial:linux", pull: false, environment: {}, resolvedImage: `sha256:${"a".repeat(64)}`
+      } };
+      state.builds.push({
+        id: "12345678-1234-4234-8234-123456789013", imageId: "partial", projectDirectory: directory,
+        target: "both", status: "running", createdAt: new Date().toISOString(),
+        input: { id: "partial", projectDirectory: directory, target: "both",
+          linux: { builder: "linux", dockerfile: "Dockerfile" }, windows: { builder: "windows", dockerfile: "Dockerfile" } },
+        results: [{ platform: "linux", status: "succeeded", stage: "ready" }, { platform: "windows", status: "pending", stage: "building" }]
+      });
     });
     await first.close();
     await second.initialize();
@@ -560,6 +703,10 @@ test("durable store excludes concurrent managers and marks unfinished work inter
     assert.equal(restored.deployments[0]?.id, "interrupted");
     assert.equal(restored.operations[0]?.status, "interrupted");
     assert.equal(restored.operations[0]?.results[0]?.error?.code, "service_restarted");
+    assert.equal(restored.builds[0]?.status, "interrupted");
+    assert.equal(restored.builds[0]?.results[0]?.status, "succeeded");
+    assert.equal(restored.builds[0]?.results[1]?.error?.code, "service_restarted");
+    assert.equal(restored.catalog.partial?.linux?.image, "partial:linux");
   } finally {
     await first.close();
     await second.close();

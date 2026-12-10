@@ -104,12 +104,13 @@ The Windows image builds on Server Core and copies the Node.js runtime and compi
 into Nano Server LTSC 2022. Its Node.js download is checksum-verified; override both `NODE_VERSION`
 and `NODE_SHA256` build arguments together when upgrading.
 
-## Container management REST API
+## Local Container Management REST API
 
 A **separate native Windows process** manages Linux containers through WSLc and Windows containers
 through nerdctl/containerd. The task API above is unchanged. A graphical dashboard is served at `/`.
-The management API supports Linux-only, Windows-only, and combined deployments using profiles
-in [management.config.json](./management.config.json) or trusted custom images selected in the dashboard.
+The management API supports Linux-only, Windows-only, and combined deployments using the
+**Container images** configured in [management.config.json](./management.config.json) or built and
+imported through the local-project wizard.
 
 ### Prerequisites and images
 
@@ -147,7 +148,8 @@ If a compatible image already exists in another containerd namespace, use `nerdc
 <source> save --output <archive> <image>`, load it into the configured namespace, and tag it there
 as `cross-platform-app-windows:local`. These commands require access to containerd's named pipe.
 Building Windows images with nerdctl requires a separately configured, compatible BuildKit daemon;
-this API does not install a builder or build images during a request.
+this API does not install or reconfigure builders. The project wizard can queue builds using
+explicitly selected, already configured Docker Buildx/BuildKit builders.
 
 Both profile images must use this app's Node.js layout, expose the configured HTTP port,
 honor `PORT` and `Storage__Directory`, and provide the configured health path. The Windows profile
@@ -183,12 +185,12 @@ for an explicit launch error; visiting the dashboard URL without a link cannot c
 | --- | --- | --- |
 | `Management__ApiKey` | Required | Management key, at least 32 non-blank characters. |
 | `Management__Port` | `9090` | Loopback listener port, 1024–65535. |
-| `Management__Config` | `management.config.json` | Trusted administrator-controlled profile configuration, relative to the process working directory. |
+| `Management__Config` | `management.config.json` | Trusted administrator-controlled Container images configuration, relative to the process working directory. |
 | `Management__Directory` | `data/management` | Durable deployment/operation state and heartbeat-backed exclusive lock. |
 | `TaskApi__Key` | Required by sample profile | Application credential injected as `Api__Key` into new/recreated containers. |
 
 Profile `environment` values are **service environment-variable names**, not literal secrets.
-Custom deployments can supply image references and literal environment values. Requests cannot
+New deployments must select an entry from Container images (configured or successfully imported). Deployment requests cannot
 supply commands, bind mounts, runtime names, privilege flags, or isolation options. Profile
 config changes require a management-service restart.
 Treat configuration, state, executable search paths, and the Windows account as trusted.
@@ -217,58 +219,89 @@ URL. Live managed-container inventory also discovers current URLs (it does not p
 The sample profile uses port 18080 to avoid the task API's usual local port 8080; choose another
 unoccupied port if necessary.
 
-### Custom images from the dashboard
+### Container images
 
-Use **Launch custom images**, select Linux, Windows, or both, and click **Load local images**
-for each selected OS. The image field offers local-image suggestions and also accepts registry
-references such as `nginx:stable`. Choose **Pull from registry before first launch** for a registry
-image; otherwise it must already exist in the configured WSLc session or containerd namespace.
-Both-platform deployments require separate image references for each OS.
+The **Container images** section appears directly above **Create deployment**, not alongside it.
+Choose a target and a listed entry to create a deployment. Only entries supporting every selected
+OS are offered. There is no Deployment source selector or arbitrary image/registry input.
+An unsupported target shows an explanation and disables creation until a compatible entry is selected.
+With one entry, its details appear directly. With more than one, a dropdown selects a single
+detail card instead of displaying every image. The separate Create deployment selector is
+filtered by target OS.
 
-Custom images preserve their own entrypoint and command, receive only the environment overrides
-you enter, and do not receive the task app's data volume, restart policy, PORT, or credentials.
-Linux TCP publishing is optional and requires both container and localhost port fields.
-Windows keeps Hyper-V isolation and private NAT networking. Its application link is available only
-when a port is configured and container inspection reports a private IPv4 address; no Node.js
-executable is assumed inside a custom image. Readiness means the container is running, not that
-the application has passed an HTTP health check. Applications must start from the image defaults.
+Configured entries come from the `profiles` configuration key in
+[management.config.json](./management.config.json); it is not every cached runtime image.
+Administrators add or change entries there, then restart the backend and refresh the dashboard.
+The JSON key `profiles`, REST route `/v1/profiles`, and deployment field `profile` retain their
+existing names for compatibility. Configured entries use the task-app port, storage, environment
+and HTTP-health conventions; their images must already be present in the configured runtime.
+Successfully built/imported generic entries persist separately in management state and appear
+automatically in both image selectors without restarting the backend.
 
-Registry authentication uses the runtime's existing login under the backend's Windows account;
-configure private-registry access externally. Pulls run in the existing operation queue and are
-subject to `commandTimeoutMs`. The image is checked for the selected OS and amd64 architecture
-before creation, and the resolved immutable image ID is persisted before any replacement is
-removed. Subsequent start/restart uses that ID without pulling a newer tag. Windows base-image
-compatibility with the host is additionally enforced by the runtime.
+The REST API enforces the same restriction: new deployments require a listed configured/imported `profile` ID;
+unlisted IDs and all `custom` creation payloads are rejected before runtime changes.
+`GET /v1/images` remains a read-only runtime-image inventory, not permission to deploy those images.
+Manual archive/file uploads, arbitrary host mounts, custom commands, and registry credential
+entry in the dashboard are not supported. The project wizard creates and imports its own temporary archives.
 
-Environment overrides are limited to 32 entries and the request body to 16 KiB. Values are stored
-in local deployment state and returned to authenticated API callers: **do not enter secrets**.
-They are redacted from logs returned for that deployment, but logs can still contain other sensitive
-data. Use trusted images only: arbitrary image execution expands the administrative trust boundary.
-Image archives, file uploads, arbitrary host mounts, custom commands, and registry credential
-entry in the dashboard are not supported.
-
-Example `POST /v1/deployments` body (use `custom` instead of `profile`):
-
-```json
-{
-  "id": "my-nginx",
-  "target": "linux",
-  "linuxHostPort": 18100,
-  "custom": {
-    "linux": {
-      "image": "nginx:stable",
-      "pull": true,
-      "containerPort": 80,
-      "environment": {}
-    }
-  }
-}
-```
-
-Existing lifecycle controls work for custom deployments. The profile editor can change a custom
-deployment's Linux host port, or explicitly switch it to an approved profile. To choose another
-custom image or change custom environment/port settings, delete and recreate the custom deployment.
+Previously saved custom-image deployments remain manageable: Start, Stop, Restart, Delete,
+logs, and existing Linux host-port updates are retained. The editor can also switch them to a
+Container images entry. New unlisted deployments cannot be created, including after deletion.
+Existing custom images retain their own startup defaults and pinned image IDs, without task-app
+credentials, automatic data volumes, or HTTP-health assumptions. Their environment overrides
+remain plaintext in local state and authenticated API responses: do not store secrets there.
 Custom writable-layer data is lost on recreation because no persistent volume is automatically mounted.
+
+### Build and import a local project
+
+1. Have your IDE agent prepare the application, its dependencies, a reviewed `.dockerignore`,
+   and a Dockerfile for each intended OS. Use `COPY` instructions for required application files.
+   The wizard detects TypeScript/Node.js (`package.json`, TypeScript dependencies or `tsconfig.json`)
+   and Rust (`Cargo.toml`). Other languages work with suitable Dockerfiles. Detection does not
+   generate source or Dockerfiles, install compilers, or call an AI model.
+2. Configure and start compatible Docker Buildx/BuildKit builders outside this app, under the
+   backend's Windows account. Check `docker buildx ls`. Provide an explicit builder name for
+   each selected OS; builders must support OS/amd64 builds and Docker archive export.
+   Windows BuildKit is dependent on the Windows builder's supported implementation/features.
+   A Linux builder cannot build arbitrary Windows Dockerfiles. No automatic Docker context,
+   daemon, isolation-mode or builder switching is performed.
+3. In **Container images**, click **Build and import project**, enter the absolute local project
+   folder, and click **Inspect project**. Network/device paths, drive roots and the home folder
+   are rejected. The backend reads the folder on this Windows computer, not inside a remote
+   Codespace or the browser. Download/clone a remote project locally first.
+4. Choose a unique image name and target. Inspection suggests `Dockerfile.linux`,
+   `Dockerfile.windows`, their equivalents under `containers`, or `Dockerfile`. Dockerfile paths
+   must stay inside the project, including after resolving links. Enter the configured builder
+   names and optional per-OS application TCP ports, then confirm **Build and import**.
+5. The queued job runs `docker buildx build` against each selected builder, exports a temporary
+   Docker archive, loads it through `wslc --session ... load --input ...` or
+   `nerdctl --namespace ... load --input ...`, and validates OS, amd64 architecture, and image ID.
+   Archives are removed afterward. Builds share the mutation queue with deployment operations.
+   `buildTimeoutMs` in the configuration defaults to 30 minutes per command (maximum two hours).
+6. Follow per-platform building/loading/validating/ready or explicit failure stages in the images
+   section and Operation history. Successful platforms immediately become deployable; a failed
+   Windows build does not hide a successful Linux import. Retry using the same name and only
+   missing/failed platforms, or use a new name for a new version. Existing imported platforms
+   and configured names cannot be overwritten.
+7. Select the imported entry in **Create deployment**. When an application port was configured
+   during import, Linux automatically receives an available localhost host port, excluding ports
+   reserved by other deployments. The assigned port is saved and appears in the deployment's
+   app link; Edit deployment can change it later. Without an application port, no Linux port is published.
+   As with explicit ports, another host process claiming the port before container startup causes
+   an explicit runtime failure rather than a silent port change.
+   Imported images use their own entrypoint/command and pinned image IDs; the app adds no task-app
+   credentials, automatic data volumes, PORT/storage variables or HTTP-health assumptions.
+   Windows keeps Hyper-V isolation/private NAT; base-image compatibility is ultimately enforced
+   when the runtime launches it. Importing does not start containers.
+
+Only build trusted projects. Dockerfiles execute code on the selected builders and the build
+context is sent to them; review `.dockerignore` and exclude credentials, `.env`, keys and unrelated
+files. Builder errors are reported without returning potentially sensitive raw compiler/runtime
+output. Reproduce the build with Docker CLI for detailed diagnostics. Unavailable builders are
+explicit failures, not permission to fall back to another builder or register an unbuilt image.
+The dashboard still pauses polling when idle; refresh to resume and see the persisted job state.
+Closing/restarting the backend drains active work; recovered unfinished jobs are marked interrupted,
+with already imported platforms retained.
 
 Mutations return **HTTP 202** with an operation object, `Location: /v1/operations/{id}`, and
 `Retry-After: 1`. Acceptance is not success: poll until terminal. Example terminal response:
@@ -311,11 +344,24 @@ shell contains no credentials or inventory. All data requests remain authenticat
 
 The dashboard provides:
 
-- Linux/Windows runtime availability, container inventory, combined platform and state filters, and app links.
-  State choices reflect the reported container states and selections survive inventory polling.
-- Approved profiles and deployment creation for Linux, Windows, or both.
+- Linux/Windows runtime availability and a unified **Container inventory** with live container
+  details, app links, deployment lifecycle controls, and inline logs grouped by deployment.
+  Other containers remain read-only, including owned containers without a saved deployment.
+  Combined platform and state filters apply to the details, action targets, and OS log buttons;
+  actions only target platforms shown in a deployment group. Filter selections survive polling.
+  Saved deployments remain manageable when a container is missing or its runtime is unavailable,
+  with explicit `missing` or `unavailable` states. Use **Restart** to recreate a missing container.
+- **Container images** above deployment creation, with a selector when multiple entries exist
+  and a local-project BuildKit build/import wizard for Linux, Windows, or both.
 - Per-deployment edit/add-platform, start, stop, restart, and delete controls with target selection.
-- Destructive-action confirmations, retained-volume notices, bounded log snapshots, and operation history.
+- One **Create deployment** form restricted to Container images. The selected target
+  filters compatible entries. There is no Linux host-port field in this form: configured images
+  use their default port, and imported Linux web images receive an available localhost port
+  automatically. Edit deployment retains manual host-port changes, as does the REST API.
+- Destructive-action confirmations, retained-volume notices, bounded log snapshots, and operation history
+  available through the **Operation history** button at the top of the page. History opens in a
+  closable dialog and continues updating while polling is active. **Clear history** permanently
+  removes completed deployment/build records, retaining queued/running work, deployments and images.
   Clicking **linux logs** or **windows logs** opens a panel directly under that deployment, with
   separate container output and related management-service events (lifecycle stages, failures,
   and platform inventory errors). The OS panels are independent, survive polling, and can be
@@ -332,7 +378,7 @@ The dashboard provides:
 Existing manually created containers appear read-only. Only deployments owned by this manager
 can be changed. Desired deployment configuration is distinct from live container state.
 Updates/restarts cause downtime; deletion retains data. Choose a Linux host port not reserved by
-another deployment or host process. Profile choices are filtered by the selected target.
+another deployment or host process. Container images choices are filtered by the selected target.
 Application links open in a separate tab and may require the separate task-application key.
 The dashboard has no external scripts, fonts, local/session storage, or third-party UI dependencies.
 The browser stores only an HttpOnly authentication cookie, not the management API key.
@@ -372,11 +418,14 @@ are rejected.
 | Method | Route | Input / response |
 | --- | --- | --- |
 | GET | `/healthz` | Management HTTP-process liveness only; does not assert runtime availability. |
-| GET | `/v1/profiles` | Approved profile IDs, platform support, images and port defaults; no secrets. |
+| GET | `/v1/profiles` | Container images IDs, `kind` (`profile` or `imported`), platform support, images and port defaults; no secrets. |
+| POST | `/v1/projects/inspect` | `{"projectDirectory":"C:\\Projects\\my-app"}`; detects languages and candidate Dockerfiles without modifying source. |
+| POST | `/v1/builds` | `{"id":"my-app-v1","projectDirectory":"C:\\Projects\\my-app","target":"linux","linux":{"builder":"my-linux-builder","dockerfile":"Dockerfile.linux","containerPort":8080}}`; HTTP 202 queued job. Supply settings for exactly the selected OSes. |
+| GET | `/v1/builds` | Persisted build jobs, per-platform stages/results and explicit failures. |
 | GET | `/v1/images?platform=linux` | Tagged local images in the configured runtime store as `{"images":["nginx:stable"]}`; platform is required. |
 | GET | `/v1/containers?target=both` | Live normalized inventory, grouped by platform; `target` defaults to `both`. Includes unmanaged containers read-only. Windows inventory is limited to the configured namespace. |
 | GET | `/v1/deployments` | Persisted desired deployment specifications. |
-| POST | `/v1/deployments` | `{"id":"demo","profile":"task-api","target":"both","linuxHostPort":18080}` |
+| POST | `/v1/deployments` | `{"id":"demo","profile":"task-api","target":"both","linuxHostPort":18080}`; a configured list entry is required; `custom` payloads are rejected. |
 | GET | `/v1/deployments/{id}` | Desired specification, not proof of a running container. |
 | PATCH | `/v1/deployments/{id}` | `{"target":"linux","linuxHostPort":18081}` or `{"target":"both","profile":"task-api"}`; requires at least one configuration change field. |
 | DELETE | `/v1/deployments/{id}?target=both` | Delete selected containers, retain data volumes. `target` is required. |
@@ -386,6 +435,7 @@ are rejected.
 | POST | `/v1/deployments/{id}/stop` | `{"target":"windows"}` |
 | POST | `/v1/deployments/{id}/restart` | `{"target":"both"}` |
 | GET | `/v1/operations` | Persisted operation history, in submission order. |
+| DELETE | `/v1/operations` | Clear completed deployment/build history; returns `{cleared,retained}` and preserves active work and image/deployment state. |
 | GET | `/v1/operations/{id}` | Queued/running/terminal operation and per-platform results. |
 
 Live inventory response:
@@ -456,6 +506,10 @@ tokens use fragments, never URL queries or backend logs. The API is a local, sin
 administrative boundary, not a remote multi-user control plane.
 
 ## Windows executable packaging
+
+The display name is **Local Container Management**. The executable/settings filenames,
+internal environment-variable names and existing session-cookie prefix remain `ContainerControl`
+for compatibility with installed shortcuts, credentials and settings.
 
 The Windows x64 packaging pipeline embeds the management API, its dependencies, the dashboard,
 and Node.js 24.23.0 into `release/ContainerControl.exe`. The executable's Windows manifest requests

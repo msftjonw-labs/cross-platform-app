@@ -2,7 +2,8 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { createDeployment, identifier, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
+import { buildProject, createDeployment, identifier, inspectProject, ManagementError, platform, publicError, target, targetRequest, updateDeployment } from "./models.ts";
+import { inspectLocalProject } from "./projects.ts";
 import type { Operation } from "./models.ts";
 import type { ManagementService } from "./service.ts";
 import { dashboardAsset } from "./assets.ts";
@@ -160,7 +161,16 @@ export function createManagementApi(
       json(response, 200, { images: await service.images(input.platform) });
     } else if (method === "GET" && path === "/v1/profiles") {
       z.strictObject({}).parse(query);
-      json(response, 200, service.profiles());
+      json(response, 200, await service.profiles());
+    } else if (method === "POST" && path === "/v1/projects/inspect") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await inspectLocalProject(inspectProject.parse(await body(request)).projectDirectory));
+    } else if (method === "GET" && path === "/v1/builds") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await service.builds());
+    } else if (method === "POST" && path === "/v1/builds") {
+      z.strictObject({}).parse(query);
+      json(response, 202, await service.build(buildProject.parse(await body(request))));
     } else if (method === "GET" && path === "/v1/containers") {
       const input = z.strictObject({ target: target.default("both") }).parse(query);
       json(response, 200, { runtimes: await service.inventory(input.target) });
@@ -173,6 +183,9 @@ export function createManagementApi(
     } else if (method === "GET" && path === "/v1/operations") {
       z.strictObject({}).parse(query);
       json(response, 200, await service.operations());
+    } else if (method === "DELETE" && path === "/v1/operations") {
+      z.strictObject({}).parse(query);
+      json(response, 200, await service.clearHistory());
     } else {
       const operationMatch = /^\/v1\/operations\/([^/]+)$/.exec(path);
       const match = /^\/v1\/deployments\/([^/]+)(?:\/(containers|logs|start|stop|restart))?$/.exec(path);

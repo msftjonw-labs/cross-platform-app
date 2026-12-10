@@ -9,6 +9,7 @@ import { ManagementService } from "./service.ts";
 import { ManagementStore } from "./store.ts";
 import { DashboardSessions } from "./sessions.ts";
 import { ManagementEvents } from "./events.ts";
+import { BuildKitProjects } from "./projects.ts";
 
 export async function startManagement(
   env: NodeJS.ProcessEnv = process.env,
@@ -41,7 +42,7 @@ export async function startManagement(
         fatal = true;
         console.error("Management persistence failed; stopping:", error instanceof Error ? error.name : "unknown error");
         void shutdown().catch(fail);
-      }, events);
+      }, events, new BuildKitProjects(config, commandRunner(config.buildTimeoutMs)));
     const server = createManagementApi(service, settings.Management__ApiKey, sessions, (action) => {
       if (lifecyclePending || stopping) throw new ManagementError(409, "lifecycle_busy", "The backend is already stopping or restarting.");
       lifecyclePending = true;
@@ -113,8 +114,8 @@ export async function startManagement(
       try {
         await launch();
       } catch {
-        console.error("Could not open the dashboard in your default browser. Check the browser association and launch Container Control again to retry.");
-        if (!consoleInput) throw new Error("Could not open the dashboard. Check the Windows default browser association and launch Container Control again.");
+        console.error("Could not open the dashboard in your default browser. Check the browser association and launch Local Container Management again to retry.");
+        if (!consoleInput) throw new Error("Could not open the dashboard. Check the Windows default browser association and launch Local Container Management again.");
       }
     };
     if (consoleInput) {
